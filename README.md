@@ -109,6 +109,8 @@ crucible ui
 
 The example compares Claude Code at low and high effort. Change `producer.agent` or `judge.agent` to use Codex or Cursor; each selected provider needs a login. `run` prints the run ID early, then saves the report and archives the outputs when it finishes.
 
+The agents reach their providers through the `crucible run` process, so closing its terminal stops them. Add `--detach` to run in the background instead: Crucible prints the run ID and a log path, and the run keeps going after the terminal or agent session closes.
+
 For a custom test, run `crucible init my-test.yaml`, edit the experiment, and write its Markdown rubric. See the [experiment reference](docs/experiments.md) for prompts, inputs, skills, environment variants, and resource settings. Set `judge: none` to compare outputs without scores; Crucible automatically captures static HTML, SVG, and Markdown. Apps that need a build or server need additional setup. Use a shared `series` name for repeated runs and `crucible series <name>` to tally them.
 
 ## Runtime and isolation

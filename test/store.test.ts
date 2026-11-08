@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { copyTree } from "../src/files.js";
-import { DeleteError, copiedRunIssues, deleteEach, deleteEntries, entryIssues, readArchive, resultIssues, scanExperiments, storeRoots } from "../src/store.js";
+import { DeleteError, checkArchive, copiedRunIssues, deleteEach, deleteEntries, entryIssues, readArchive, resultIssues, scanExperiments, storeRoots } from "../src/store.js";
 import { renderStatus, statusJson } from "../src/status.js";
 import type { ResolvedRun } from "../src/types.js";
 
@@ -129,6 +129,18 @@ test("scanExperiments groups archived runs into questions and splits live runs",
   assert.equal(scan.live.inFlight[0]!.producers[0]!.health, "working");
   assert.equal(scan.live.inFlight[0]!.deletable, false);
   assert.deepEqual(scan.live.unfinished.map((run) => [run.runId, run.phase]).sort(), [["ab-00000007", "failed"], ["ab-00000008", "failed"]]);
+});
+
+test("folders in the archive root that start with an underscore are not entries", async (t) => {
+  const { archiveRoot, runsRoot } = await roots(t);
+  await archive(archiveRoot, "first", judged("ab-00000001", null, "a", { a: 8, b: 6 }, "2026-01-01T00:00:00Z"));
+  await mkdir(join(archiveRoot, "_experiments", "castle-peak-visual"), { recursive: true });
+  await writeFile(join(archiveRoot, "_experiments", "result.json"), JSON.stringify({ runId: "ab-00000002" }));
+
+  const scan = scanExperiments({ archiveRoot, runsRoot });
+  assert.deepEqual(scan.questions.flatMap((question) => question.runs.map((run) => run.name)), ["first"]);
+  assert.deepEqual(scan.reportsOnly, []);
+  assert.deepEqual(checkArchive(archiveRoot), { entries: 1, problems: [] });
 });
 
 test("readArchive rejects captures that leave the archive", async (t) => {

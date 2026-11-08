@@ -6,7 +6,7 @@ import { copyTree, listFiles, removeTree, writePrivateFile } from "./files.js";
 import { readOptionalJson, writeJson } from "./json.js";
 import { describeOutcome } from "./html.js";
 import { isJudged } from "./verdict.js";
-import { entryIssues, readmeIssue } from "./check.js";
+import { entryIssues, isArchiveEntryName, readmeIssue } from "./check.js";
 import { UserError } from "./errors.js";
 import { pathsConfig } from "./paths.js";
 import { readRunState } from "./state.js";
@@ -246,7 +246,7 @@ async function isDirectory(path: string): Promise<boolean> {
 
 export async function archiveOf(root: string, runId: string): Promise<string | null> {
   for (const entry of (await readdir(root).catch(() => [] as string[])).sort()) {
-    if (entry.startsWith(".")) continue;
+    if (!isArchiveEntryName(entry)) continue;
     const destination = join(root, entry);
     const result = await readOptionalJson<RunResult>(join(destination, "result.json")).catch(() => undefined);
     if (result?.runId === runId) return destination;

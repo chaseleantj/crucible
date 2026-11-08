@@ -9,7 +9,7 @@
 // nothing else waits on it.
 import { chmodSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
-import { entryIssues, previewIssues, resultIssues } from "./check.js";
+import { entryIssues, isArchiveEntryName, previewIssues, resultIssues } from "./check.js";
 import { UserError } from "./errors.js";
 import { agentActive, agentHealth, elapsedMs, runActive, type AgentHealth } from "./health.js";
 import { agentScratch, pathsConfig } from "./paths.js";
@@ -156,7 +156,7 @@ const INTERRUPTED = "interrupted";
 
 export function scanExperiments({ archiveRoot, runsRoot }: StoreRoots): ExperimentsScan {
   const root = resolve(archiveRoot);
-  const tests = listDirs(root).map((name) => readArchive(join(root, name), name));
+  const tests = listDirs(root).filter(isArchiveEntryName).map((name) => readArchive(join(root, name), name));
   const readable = tests.filter((test): test is ArchivedExperiment & { result: RunResult } => test.result !== null);
   return {
     root,
@@ -404,7 +404,9 @@ function describeAgent(agent: ProducerStatus, budgetMs: number): AgentProgress {
 export function checkArchive(target: string): { entries: number; problems: string[] } {
   const root = resolve(target);
   if (!isDirectory(root)) return { entries: 0, problems: [`${root}: ${isFile(root) ? "not a folder" : "does not exist"}`] };
-  const entries = isFile(join(root, "result.json")) || isFile(join(root, "report.html")) ? [root] : listDirs(root).map((name) => join(root, name));
+  const entries = isFile(join(root, "result.json")) || isFile(join(root, "report.html"))
+    ? [root]
+    : listDirs(root).filter(isArchiveEntryName).map((name) => join(root, name));
   const problems = entries.flatMap((entry) => [...new Set([...entryIssues(entry), ...readArchive(entry).issues])].map((issue) => `${entry}: ${issue}`));
   return { entries: entries.length, problems };
 }

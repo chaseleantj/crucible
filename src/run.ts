@@ -6,6 +6,9 @@ import { pathsConfig, runDirectory } from "./paths.js";
 import { readRunState } from "./state.js";
 import type { Assignment, ExperimentConfig, PathsConfig, ResolvedRun, RunLocation, RunResult, RunView } from "./types.js";
 
+/** A run ID as `crucible prepare` prints it: ab- and eight hex digits. */
+export const isRunId = (value: string) => /^ab-[a-f0-9]{8}$/.test(value);
+
 interface RunRecord {
   runId: string;
   tempDir: string;
@@ -16,7 +19,7 @@ interface RunRecord {
  * older runner can still be cleaned even when its experiment no longer loads.
  */
 export async function loadRunLocation(runId: string, paths: PathsConfig = pathsConfig()): Promise<RunLocation> {
-  if (!/^ab-[a-f0-9]{8}$/.test(runId)) throw new UserError(`Invalid run ID: ${runId}`);
+  if (!isRunId(runId)) throw new UserError(`Invalid run ID: ${runId}`);
   const runDir = runDirectory(runId, paths);
   let record: RunRecord;
   try {
@@ -94,7 +97,7 @@ export async function listRuns(paths: PathsConfig = pathsConfig()): Promise<List
     throw error;
   }
   const runs: ListedRun[] = [];
-  for (const runId of entries.filter((entry) => /^ab-[a-f0-9]{8}$/.test(entry)).sort()) {
+  for (const runId of entries.filter(isRunId).sort()) {
     try {
       const [view, config, result] = await Promise.all([
         readRunState(runDirectory(runId, paths)),

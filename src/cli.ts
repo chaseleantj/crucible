@@ -1,5 +1,7 @@
+import { spawn } from "node:child_process";
+import { closeSync, openSync, writeSync } from "node:fs";
 import { copyFile, constants } from "node:fs/promises";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { archiveRun } from "./archive.js";
@@ -12,23 +14,23 @@ import { chromiumProblem } from "./playwright.js";
 import { prepareRun } from "./prepare.js";
 import { formatBytes, pruneCandidates, pruneRun } from "./prune.js";
 import { reportRun, cleanRun } from "./report.js";
-import { listRuns, loadRun, loadRunLocation } from "./run.js";
+import { isRunId, listRuns, loadRun, loadRunLocation } from "./run.js";
 import { agentChecks, startRun, stopRun } from "./runner.js";
 import { harborChecks } from "./harbor.js";
 import { renderSeries, renderSeriesIndex, resultCell } from "./series.js";
 import { renderStatus, statusJson, table, watchStatus } from "./status.js";
 import { checkArchive, scanExperiments } from "./store.js";
-import { AGENTS, type AgentName, type ShotIndex } from "./types.js";
+import { AGENTS, type AgentName, type ResolvedRun, type ShotIndex } from "./types.js";
 import { uiCommand } from "./ui.js";
 import { SETTINGS, loadUserConfig } from "./user-config.js";
 
 const HELP = `Usage:
-  crucible run <experiment.yaml> [--no-archive]  prepare, produce, judge or capture, report, and archive in one go
+  crucible run <experiment.yaml|run-id> [--no-archive] [--detach]  prepare, produce, judge or capture, report, and archive in one go
   crucible prepare <experiment.yaml>   freeze inputs and print the run ID
-  crucible start <run-id>              launch pending producers (also relaunches failed arms)
+  crucible start <run-id> [--detach]   launch pending producers (also relaunches failed arms)
   crucible status <run-id> [--watch|--json]  show, follow, or emit producer progress
   crucible stop <run-id>               stop a run's producers or judge
-  crucible judge <run-id>              judge the anonymous outputs
+  crucible judge <run-id> [--detach]   judge the anonymous outputs
   crucible capture <run-id>            picture each arm's pages; for a run with judge: none
   crucible report <run-id>             write result.json, report.md, and report.html; print the report path
   crucible archive <run-id> [--to <dir>] [--build-dir <dir>]  copy the run into the archive and print the path
@@ -41,7 +43,11 @@ const HELP = `Usage:
   crucible prune [--older-than <days>] [--yes]  delete finished local runs the archive already holds; dry run without --yes
   crucible doctor [<agent>...]         check Harbor, credentials, and Chromium without starting a run
   crucible config                      show the resolved settings and where each came from
-  crucible ui [--port N] [--no-open]   open the dashboard of running tests and results`;
+  crucible ui [--port N] [--no-open]   open the dashboard of running tests and results
+
+--detach runs the command in the background, in its own session, so it keeps
+going when the terminal or agent session that launched it exits. It prints
+the run ID and the log path, then returns.`;
 
 /**
  * Commands that work on the run records and the archive as a whole rather
@@ -80,9 +86,13 @@ async function main(args: string[]): Promise<void> {
   }
   if (command === "run") {
     const archive = !options.includes("--no-archive");
-    rejectOptions(options.filter((option) => option !== "--no-archive"));
-    const run = await prepareRun(await loadConfig(target));
-    stdout.write(`Prepared ${run.runId}\n`);
+    const detach = options.includes("--detach");
+    rejectOptions(options.filter((option) => option !== "--no-archive" && option !== "--detach"));
+    // A run ID continues a prepared run; this is also how --detach hands the
+    // run it prepared to the background process.
+    const run = isRunId(target) ? await loadRun(target) : await prepareRun(await loadConfig(target));
+    if (!isRunId(target)) stdout.write(`Prepared ${run.runId}\n`);
+    if (detach) return launchDetached(run, ["run", run.runId, ...(archive ? [] : ["--no-archive"])]);
     await startRun(run);
     stdout.write(`Producers complete for ${run.runId}\n`);
     // With no judge nothing ranks the outputs, so the runner pictures them
@@ -112,6 +122,10 @@ async function main(args: string[]): Promise<void> {
   }
 
   const run = await loadRun(target);
+  if ((command === "start" || command === "judge") && options.includes("--detach")) {
+    rejectOptions(options.filter((option) => option !== "--detach"));
+    return launchDetached(run, [command, run.runId]);
+  }
   if (command === "start") {
     rejectOptions(options);
     await startRun(run);
@@ -148,6 +162,33 @@ async function main(args: string[]): Promise<void> {
     stdout.write(`${await archiveRun(run, values["--to"], values["--build-dir"])}\n`);
   } else {
     throw new UserError(`Unknown command: ${command}\n\n${HELP}`);
+  }
+}
+
+/**
+ * Relaunch a command as a background process in its own session, with stdin
+ * closed and its output appended to runner.log in the run directory. The
+ * credential brokers live in the runner process, so a runner tied to a
+ * terminal or agent session would take every producer down with it.
+ */
+function launchDetached(run: ResolvedRun, args: string[]): void {
+  const log = join(run.runDir, "runner.log");
+  const output = openSync(log, "a", 0o600);
+  try {
+    writeSync(output, `\n${new Date().toISOString()} crucible ${args.join(" ")}\n`);
+    const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, ...args], {
+      detached: true,
+      stdio: ["ignore", output, output],
+    });
+    child.unref();
+    stdout.write([
+      `Running ${run.runId} in the background (pid ${child.pid}).`,
+      `Log: ${log}`,
+      `Follow it with: crucible status ${run.runId} --watch`,
+      "",
+    ].join("\n"));
+  } finally {
+    closeSync(output);
   }
 }
 

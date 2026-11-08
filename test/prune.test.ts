@@ -67,6 +67,14 @@ test("prune takes archived finished runs and leaves everything else alone", asyn
   }
 });
 
+test("a result kept in an underscore folder of the archive does not count as archived", async (t) => {
+  const paths = await roots(t);
+  await writeRun(paths, { runId: "ab-00000001", state: "reported" });
+  await mkdir(join(paths.archiveRoot, "_experiments"), { recursive: true });
+  await writeFile(join(paths.archiveRoot, "_experiments", "result.json"), JSON.stringify({ runId: "ab-00000001" }));
+  assert.deepEqual(await pruneCandidates(undefined, paths), []);
+});
+
 test("--older-than also takes finished unarchived runs past the cutoff", async (t) => {
   const paths = await roots(t);
   await writeRun(paths, { runId: "ab-00000005", state: "judged", ageDays: 40 });

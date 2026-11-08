@@ -7,6 +7,8 @@ The first public release.
 - All agent CLIs run in disposable Linux guests through Harbor and Apple Container. A shared concurrency limit queues work before creating guests; native automatic permission review runs inside the guest boundary (Codex approve-for-me, Claude auto, Cursor auto-review). Existing credential broker authentication remains on the host.
 - Arms can override the task prompt and receive their own frozen input files or directories, including reference pictures. Effective prompts and input names are recorded with revealed results.
 - Output collection no longer fails when an agent leaves a Python virtualenv, an absolute or escaping link, or a pipe in its workspace. The copy leaves those out and the report lists them.
+- `run`, `start`, and `judge` take `--detach`. The command continues in the background, in its own session, and writes its output to `runner.log` in the run directory. A closed terminal or agent session no longer takes the credential brokers, and with them every running agent, down. `crucible run <run-id>` continues a prepared run.
+- Folders in the archive root whose names start with an underscore, such as `_experiments/`, are not archive entries. `check`, `list`, the dashboard, and `prune` skip them.
 - Runtime setup pins Harbor and builds the guest image. `sandbox: false` and host `nodeModules` sharing now give explicit migration errors.
 
 - `crucible run` prepares, produces, judges, reports, and archives an experiment in one command. Each step also has its own command.

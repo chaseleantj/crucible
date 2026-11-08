@@ -7,6 +7,7 @@ import {
   optionalBoolean, optionalObject, optionalString, optionalStringArray, requireObject, requireString, requireStringArray,
   resolvePath, unique, type ObjectValue,
 } from "./fields.js";
+import { isRunId } from "./run.js";
 import { slug } from "./slug.js";
 import { loadUserConfig, type UserConfig } from "./user-config.js";
 import { AGENTS, type AgentIdentity, type AgentName, type ArmConfig, type ArmOverride, type ExperimentConfig, type JudgeConfig, type ProducerConfig, type McpServerConfig, type RuntimeConfig, type SkillEnvironment, type SkillsConfig } from "./types.js";
@@ -234,7 +235,7 @@ function parseArm(value: ObjectValue, label: string, baseDir: string): Unlabelle
     const reuse = requireObject(value.reuse, `${label}.reuse`);
     if (Object.keys(reuse).some((key) => key !== "run" && key !== "arm")) throw new UserError(`${label}.reuse may only set run and arm`);
     const run = requireString(reuse.run, `${label}.reuse.run`);
-    if (!/^ab-[a-f0-9]{8}$/.test(run)) throw new UserError(`${label}.reuse.run must be a run ID`);
+    if (!isRunId(run)) throw new UserError(`${label}.reuse.run must be a run ID`);
     return {
       ...(value.label !== undefined ? { label: requireString(value.label, `${label}.label`) } : {}),
       reuse: { run, arm: requireString(reuse.arm, `${label}.reuse.arm`) },

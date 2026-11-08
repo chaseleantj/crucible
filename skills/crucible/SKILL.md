@@ -25,7 +25,7 @@ If `prepare` stops because a baseline skill or project file names a candidate, a
 
 ## Run and watch
 
-Start `crucible run <experiment.yaml>` in the background. It prepares, runs the producers, judges, reports, and archives, and prints the run ID early.
+Start `crucible run <experiment.yaml> --detach`. It prepares the run, prints the run ID and a log path, and returns; a background process then runs the producers, judges, reports, and archives. Always detach: the agents' credentials go through the runner process, so a runner tied to your session would fail every producer when the session ends. If the run does not start, read the log it printed.
 
 Check `crucible status <run-id> --json` every few minutes. Stay quiet while everything is healthy. Tell the user when:
 
@@ -33,7 +33,7 @@ Check `crucible status <run-id> --json` every few minutes. Stay quiet while ever
 - an agent is `near timeout` (say how much time is left and whether files are still changing);
 - all producers finish, with their elapsed times.
 
-If the user asks how it is going, answer from `--json`, not from memory. If an arm fails or is stopped, `crucible start <run-id>` relaunches it from the frozen inputs. Use `crucible stop <run-id>` rather than killing processes; it stops the judge as well as producers. If the user wants to watch themselves, `crucible ui` serves a local dashboard.
+If the user asks how it is going, answer from `--json`, not from memory. If an arm fails or is stopped, `crucible start <run-id> --detach` relaunches it from the frozen inputs. Detach `crucible judge <run-id>` the same way. Use `crucible stop <run-id>` rather than killing processes; it stops the judge as well as producers. If the user wants to watch themselves, `crucible ui` serves a local dashboard.
 
 ## Report the result
 

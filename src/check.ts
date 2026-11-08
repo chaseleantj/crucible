@@ -16,6 +16,13 @@ export const README_WORD_LIMIT = 200;
 const REQUIRED_FILES = ["README.md", "result.json", "report.html"];
 const ALLOWED_FOLDERS = ["outputs", "dependencies"];
 
+/**
+ * Whether a folder in the archive root is an entry. A name that starts with an
+ * underscore marks material kept beside the entries, such as experiment files
+ * and rubrics; a dot marks a hidden folder. Neither is an entry.
+ */
+export const isArchiveEntryName = (name: string) => !name.startsWith("_") && !name.startsWith(".");
+
 export const wordCount = (text: string) => text.trim().split(/\s+/u).filter(Boolean).length;
 
 /** Why a README is not a short note, or null when it is. */
