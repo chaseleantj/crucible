@@ -1,6 +1,9 @@
 import asyncio
 import base64
+from contextlib import redirect_stdout
+import io
 import json
+import os
 import subprocess
 from pathlib import Path
 import tempfile
@@ -74,6 +77,87 @@ class BoundaryTests(unittest.TestCase):
             (arm / "withheld").symlink_to(Path(root) / "other-arm")
             with self.assertRaisesRegex(ValueError, "escapes"):
                 worker.validate_upload(arm)
+
+
+class StagingTests(unittest.TestCase):
+    def stage(self, build, excluded=()):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, staging = Path(temporary) / "source", Path(temporary) / "copy"
+            source.mkdir()
+            build(source, Path(temporary))
+            output = io.StringIO()
+            with redirect_stdout(output):
+                exec(worker.staging_script(str(source), str(staging), excluded), {})
+            files = sorted(str(path.relative_to(staging)) + ("@" if path.is_symlink() else "") for path in staging.rglob("*"))
+            return json.loads(output.getvalue()), files
+
+    def test_leaves_out_virtualenvs_and_entries_the_host_unpacker_refuses(self):
+        def build(source, outside):
+            (source / "deck.html").write_text("slides")
+            (source / "assets").mkdir()
+            (source / "assets" / "photo.jpg").write_text("jpg")
+            (source / "assets" / "same-photo.jpg").symlink_to("photo.jpg")
+            venv = source / ".scratch" / "venv"
+            (venv / "bin").mkdir(parents=True)
+            (venv / "pyvenv.cfg").write_text("home = /usr/bin")
+            (venv / "bin" / "python").symlink_to("/usr/bin/python3")
+            (source / "absolute").symlink_to(source / "deck.html")
+            (source / "escape").symlink_to(outside)
+            os.mkfifo(source / "pipe")
+        omitted, files = self.stage(build)
+        self.assertEqual(omitted, [".scratch/venv (virtualenv)", "absolute (absolute or external link)",
+                                   "escape (absolute or external link)", "pipe (special file)"])
+        self.assertEqual(files, [".scratch", "assets", "assets/photo.jpg", "assets/same-photo.jpg@", "deck.html"])
+
+    def test_top_level_exclusions_are_not_reported(self):
+        def build(source, outside):
+            (source / ".runtime").mkdir()
+            (source / ".runtime" / "broker.log").write_text("host only")
+            (source / "notes.md").write_text("kept")
+        omitted, files = self.stage(build, (".runtime", ".context", "input"))
+        self.assertEqual(omitted, [])
+        self.assertEqual(files, ["notes.md"])
+
+
+class CollectTests(unittest.IsolatedAsyncioTestCase):
+    async def test_downloads_the_staged_copy_and_reports_what_was_left_out(self):
+        with tempfile.TemporaryDirectory() as root:
+            instance = worker.Worker()
+            self.addCleanup(instance.scratch.cleanup)
+            instance.workspace = Path(root)
+            (instance.workspace / "source").mkdir()
+            commands = []
+
+            async def run(command, **kwargs):
+                commands.append(command)
+                return SimpleNamespace(return_code=0, stdout='[".venv (virtualenv)"]\n', stderr="")
+
+            async def download(guest, local):
+                Path(local).mkdir(parents=True)
+                (Path(local) / "deck.html").write_text("slides")
+
+            instance.environment = SimpleNamespace(exec=run, download_dir=AsyncMock(side_effect=download))
+            result = await instance.collect("source")
+            self.assertEqual(result, {"omitted": [".venv (virtualenv)"]})
+            copy = instance.environment.download_dir.await_args.args[0]
+            self.assertTrue(copy.startswith("/run/crucible/collect-"))
+            self.assertIn("/workspace/source", commands[0])
+            self.assertTrue(any(command == f"rm -rf -- {copy}" for command in commands))
+            self.assertEqual((instance.workspace / "source" / "deck.html").read_text(), "slides")
+
+    async def test_download_failure_names_the_collected_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            instance = worker.Worker()
+            self.addCleanup(instance.scratch.cleanup)
+            instance.workspace = Path(root)
+            (instance.workspace / "source").mkdir()
+
+            async def run(command, **kwargs):
+                return SimpleNamespace(return_code=0, stdout="[]\n", stderr="")
+
+            instance.environment = SimpleNamespace(exec=run, download_dir=AsyncMock(side_effect=RuntimeError("tar exited 2")))
+            with self.assertRaisesRegex(RuntimeError, "Could not copy source out of the guest: tar exited 2"):
+                await instance.collect("source")
 
 
 class SupervisorTests(unittest.TestCase):

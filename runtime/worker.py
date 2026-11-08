@@ -156,6 +156,42 @@ def validate_upload(source):
             raise ValueError(f"Input symlink escapes the assigned tree: {path.name}")
 
 
+def staging_script(source, staging, excluded):
+    # Harbor unpacks downloads with tarfile's "data" filter, which aborts the whole
+    # copy on one absolute or escaping link or special file. A virtualenv is full
+    # of such links and is never a deliverable, so the copy leaves it out whole.
+    return f"""
+import json, os, shutil, stat
+source, staging, excluded = {source!r}, {staging!r}, {sorted(excluded)!r}
+root = os.path.realpath(source)
+omitted = []
+
+def reason(path):
+    mode = os.lstat(path).st_mode
+    if stat.S_ISDIR(mode):
+        return "virtualenv" if os.path.isfile(os.path.join(path, "pyvenv.cfg")) else None
+    if stat.S_ISLNK(mode):
+        target = os.path.realpath(path)
+        inside = target == root or target.startswith(root + os.sep)
+        return None if inside and not os.path.isabs(os.readlink(path)) else "absolute or external link"
+    return None if stat.S_ISREG(mode) else "special file"
+
+def ignore(directory, names):
+    skipped = []
+    for name in names:
+        path = os.path.join(directory, name)
+        if directory == source and name in excluded:
+            skipped.append(name)
+        elif why := reason(path):
+            omitted.append(f"{{os.path.relpath(path, source)}} ({{why}})")
+            skipped.append(name)
+    return skipped
+
+shutil.copytree(source, staging, symlinks=True, ignore=ignore)
+print(json.dumps(sorted(omitted)))
+"""
+
+
 def firewall_script():
     # Root provisions this once; all setup and agent commands run as uid 1000.
     return """set -eu
@@ -426,15 +462,18 @@ class Worker:
             staging = Path(temporary) / "result"
             guest_source = str(PurePosixPath(GUEST_WORKSPACE) / relative)
             retained = (".runtime", ".context", "input") if relative in (".", "") else ()
-            if retained:
-                guest_source = "/run/crucible/collect-" + uuid.uuid4().hex
-                await self.checked(f"mkdir {guest_source}; find /workspace -mindepth 1 -maxdepth 1 ! -name .runtime ! -name .context ! -name input -exec cp -a -- {{}} {guest_source}/ \\;", user="root")
+            # Copy what the host can safely unpack; the agent's workspace is left as it was.
+            guest_copy = "/run/crucible/collect-" + uuid.uuid4().hex
             try:
-                await asyncio.wait_for(self.environment.download_dir(guest_source, staging), 300)
+                staged = await self.checked("/usr/bin/python3 -I -c " + shlex.quote(staging_script(guest_source, guest_copy, retained)), user="root", timeout_sec=300)
+                omitted = json.loads(staged.stdout.strip().splitlines()[-1])
+                try:
+                    await asyncio.wait_for(self.environment.download_dir(guest_copy, staging), 300)
+                except Exception as error:
+                    raise RuntimeError(f"Could not copy {relative} out of the guest: {error}") from error
             finally:
                 await self.restore_permissions()
-                if retained:
-                    await self.checked("rm -rf -- " + shlex.quote(guest_source), user="root")
+                await self.checked("rm -rf -- " + shlex.quote(guest_copy), user="root")
             validate_upload(staging)
             backup = Path(temporary) / "previous"
             # Host-only runtime logs/configuration are never replaced by guest files.
@@ -452,7 +491,7 @@ class Worker:
                 if backup.exists():
                     backup.rename(target)
                 raise
-        return {}
+        return {"omitted": omitted}
 
     async def close(self):
         clean = self.environment is None

@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { buildManifest, removeLinks, verifyManifest } from "./files.js";
 import { readJson, writeJson } from "./json.js";
+import { COLLECTION_FILE } from "./recovery.js";
 import { hiddenFrom, scanFiles, scanTree } from "./leaks.js";
 import { MATERIAL_FILE } from "./prepare.js";
 import { readReuseRecord } from "./reuse.js";
@@ -27,11 +28,13 @@ export async function auditRun(run: ResolvedRun): Promise<AuditReport> {
   const contextChanges: Record<string, string[]> = {};
   const leakFindings: Record<string, LeakFinding[]> = {};
   const removedLinks: Record<string, string[]> = {};
+  const leftInGuest: Record<string, string[]> = {};
 
   for (const [producerId, label] of Object.entries(run.assignment.arms)) {
     const producerDir = join(run.tempDir, producerId);
     // First, before anything reads the output.
     if (!run.config.arms.find((arm) => arm.label === label)?.reuse) removedLinks[label] = await removeLinks(join(producerDir, "source"));
+    leftInGuest[label] = (await readJson<{ omitted: string[] }>(join(run.runDir, "producers", producerId, COLLECTION_FILE)).catch(() => ({ omitted: [] }))).omitted;
     const expectedContext = await readJson<FileManifest>(join(run.runDir, "manifests", `${producerId}-context.json`));
     contextChanges[producerId] = await verifyManifest(join(producerDir, ".context"), expectedContext);
     if (run.config.arms.find((arm) => arm.label === label)?.reuse) {
@@ -63,6 +66,8 @@ export async function auditRun(run: ResolvedRun): Promise<AuditReport> {
     ...Object.entries(contextChanges)
       .filter(([, changes]) => changes.length > 0)
       .map(([producerId, changes]) => `Frozen context changed for ${producerId}: ${changes.join(", ")}`),
+    ...Object.entries(leftInGuest).filter(([, paths]) => paths.length > 0)
+      .map(([label, paths]) => `Left ${paths.length === 1 ? "an entry" : `${paths.length} entries`} in ${label}'s guest that cannot be copied out safely: ${paths.join(", ")}`),
     ...Object.entries(removedLinks).filter(([, paths]) => paths.length > 0)
       .map(([label, paths]) => `Removed ${paths.length === 1 ? "a link or special file" : `${paths.length} links or special files`} from ${label}'s output, which Crucible never follows: ${paths.join(", ")}`),
     ...Object.entries(leakFindings).flatMap(([label, findings]) => findings

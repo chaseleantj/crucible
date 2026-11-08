@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { archiveRun } from "../src/archive.js";
@@ -9,6 +9,7 @@ import { loadConfig } from "../src/config.js";
 import { readJson } from "../src/json.js";
 import { judgeRun } from "../src/judge.js";
 import { prepareRun } from "../src/prepare.js";
+import { COLLECTION_FILE } from "../src/recovery.js";
 import { reportRun } from "../src/report.js";
 import { updateProducer } from "../src/state.js";
 import type { RunResult } from "../src/types.js";
@@ -196,4 +197,13 @@ test("replicate arms with no judge report and archive under their own labels", a
     assert.equal(await readFile(join(destination, "outputs", label, "NOTES.md"), "utf8"), "# Take\n");
   }
   assert.match(await readFile(join(destination, "README.md"), "utf8"), /Not judged: take-one, take-two produced without a verdict/);
+});
+
+test("the audit reports what a collection left in the guest", async (t) => {
+  const { run } = await prepareUnjudged(t, { "NOTES.md": "# Take\n" }, "[{label: take-one}, {label: take-two}]");
+  const producerId = Object.entries(run.assignment.arms).find(([, label]) => label === "take-one")![0];
+  await mkdir(join(run.runDir, "producers", producerId), { recursive: true });
+  await writeFile(join(run.runDir, "producers", producerId, COLLECTION_FILE), JSON.stringify({ omitted: [".venv (virtualenv)", "pipe (special file)"] }));
+  const audit = await auditRun(run);
+  assert.deepEqual(audit.warnings, ["Left 2 entries in take-one's guest that cannot be copied out safely: .venv (virtualenv), pipe (special file)"]);
 });

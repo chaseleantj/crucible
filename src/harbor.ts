@@ -158,8 +158,9 @@ export class HarborSession {
     return (await this.request<{ port: number }>("forward", { port: hostPort })).port;
   }
 
-  async collect(relativePath = "."): Promise<void> {
-    await this.request("collect", { relative: relativePath });
+  /** Copies the guest's files back; returns what was left out because the host cannot unpack it safely. */
+  async collect(relativePath = "."): Promise<string[]> {
+    return (await this.request<{ omitted?: string[] }>("collect", { relative: relativePath })).omitted ?? [];
   }
 
   close(): Promise<void> {

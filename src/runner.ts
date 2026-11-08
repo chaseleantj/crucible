@@ -11,7 +11,7 @@ import { collectProjectInstructions, copyTree, makeReadOnly, removeTree } from "
 import { agentAtWork } from "./health.js";
 import { readJson, writeJson } from "./json.js";
 import { harborChecks, memoryFailure, openHarbor, type HarborSession } from "./harbor.js";
-import { collectAgentOutput } from "./recovery.js";
+import { COLLECTION_FILE, collectAgentOutput } from "./recovery.js";
 import { skillLoader, type SkillCatalogEntry } from "./skills.js";
 import { subagentLoader, type SubagentCatalogEntry } from "./subagents.js";
 import { appendRunEvent, readRunState, resetProducer, setRunState, trackAgent, updateJudge, updateProducer } from "./state.js";
@@ -212,7 +212,8 @@ async function runProducer(run: ResolvedRun, producerId: string): Promise<string
       ...trackAgent(run.runDir, producerId, (patch) => updateProducer(run.runDir, producerId, patch)),
     });
     const oom = memoryFailure(result.memory);
-    await collectAgentOutput(session, producerDir, logDir, "source", oom && result.memory ? { error: oom, memory: result.memory } : undefined);
+    const omitted = await collectAgentOutput(session, producerDir, logDir, "source", oom && result.memory ? { error: oom, memory: result.memory } : undefined);
+    await writeJson(join(logDir, COLLECTION_FILE), { omitted });
   } catch (error) {
     let message = errorMessage(error);
     if (session) {

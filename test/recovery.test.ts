@@ -53,3 +53,10 @@ test("judge recovery excludes runtime configuration and frozen inputs", async (t
   const [recovery] = await readdir(logs);
   assert.deepEqual((await readdir(join(logs, recovery!, "output"))).sort(), ["shots", "verdict.md"]);
 });
+
+test("collection returns what the guest left out", async (t) => {
+  const root = await tempDirectory(t);
+  const omitted = await collectAgentOutput({ collect: async () => [".venv (virtualenv)"] }, root, join(root, "logs"), "source");
+  assert.deepEqual(omitted, [".venv (virtualenv)"]);
+  assert.deepEqual(await collectAgentOutput({ collect: async () => {} }, root, join(root, "logs"), "source"), []);
+});
