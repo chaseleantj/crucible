@@ -137,7 +137,7 @@ class Admission:
                     await asyncio.sleep(0.1)
                     continue
                 try:
-                    running = await self.running()
+                    running = await self.running(memory_mb)
                     line = self.waiting()
                     used = sum(guest["memoryMb"] for guest in running)
                     first = not line or line[0]["name"] == name
@@ -168,9 +168,9 @@ class Admission:
                 path.unlink(missing_ok=True)
         return sorted(line, key=lambda entry: (entry["since"], entry["name"]))
 
-    async def running(self):
+    async def running(self, memory_mb):
         """Every guest that holds memory now, removing the VMs of dead owners where it can."""
-        guests = []
+        guests = await self.legacy(memory_mb)
         for path in self.state.glob("*.json"):
             try:
                 entry = json.loads(path.read_text())
@@ -180,6 +180,37 @@ class Admission:
             if lock_held(lock) or not await self.recover(path, entry):
                 guests.append(entry)
         return guests
+
+    async def legacy(self, memory_mb):
+        """Guests of the slot pool this queue replaced, in the sibling harbor/ folder.
+
+        An older Crucible still running counts: each slot it holds is a guest of
+        this one's size, since its records name no memory. A dead owner's VM is
+        removed with its record. The folder itself stays, because an older worker
+        waiting for a slot fails if it vanishes; delete it once no older Crucible runs.
+        """
+        folder = self.state.parent / "harbor"
+        guard = try_lock(folder / "pool.lock", create=False)
+        if guard is None:
+            # Absent, or an older worker is admitting a guest now: count what it holds, recover nothing.
+            held = [lock for lock in folder.glob("slot-*.lock") if lock_held(lock)] if folder.exists() else []
+            return [{"name": lock.stem, "memoryMb": memory_mb, "label": "older Crucible"} for lock in held]
+        try:
+            guests = []
+            for lock in sorted(folder.glob("slot-*.lock")):
+                record = lock.with_suffix(".json")
+                if lock_held(lock):
+                    guests.append({"name": lock.stem, "memoryMb": memory_mb, "label": "older Crucible"})
+                elif record.exists():
+                    try:
+                        await remove_owned(json.loads(record.read_text())["name"])
+                        record.unlink()
+                    except Exception as error:
+                        print(f"Guest from an older Crucible is still left over: {error}", file=sys.stderr)
+                        guests.append({"name": lock.stem, "memoryMb": memory_mb, "label": "older Crucible"})
+            return guests
+        finally:
+            guard.close()
 
     async def recover(self, path, entry):
         if time.time() - entry.get("cleanupAttemptedAt", 0) < CLEANUP_RETRY_SECONDS:

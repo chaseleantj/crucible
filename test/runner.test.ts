@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createServer } from "node:net";
 import test from "node:test";
 import { InfrastructureError, UserError, isInfrastructureFailure } from "../src/errors.js";
-import { completionOutcome, gatewayFailure, relaunchOnce, startRun, stopRun, type ProducerFailure } from "../src/runner.js";
+import { completionOutcome, gatewayFailure, reachable, relaunchOnce, startRun, stillDriving, stopRun, type ProducerFailure } from "../src/runner.js";
 import { readRunState, recordRunner, setRunState, updateJudge, updateProducer } from "../src/state.js";
 import { renderStatus, statusJson } from "../src/status.js";
 import { prepareFixture } from "./support/run.js";
@@ -135,4 +136,32 @@ test("status calls a running run whose runner died dead, and shows where its gue
   assert.match(status, new RegExp(`^${run.runId}  dead`));
   assert.match(status, new RegExp(`the runner \\(pid ${dead}\\) exited while the run was marked running`));
   assert.equal(JSON.parse(await statusJson(run, queue)).runnerDead, true);
+});
+
+test("a relaunch goes ahead only while this runner still drives the run: stop, or a new runner, cancels it", async (t) => {
+  const { run } = await prepareFixture(t);
+  const [producerId] = Object.keys(run.assignment.arms) as [string];
+  await setRunState(run.runDir, "running");
+  await recordRunner(run.runDir);
+  await updateProducer(run.runDir, producerId, { state: "ready", relaunchAt: new Date().toISOString() });
+  assert.equal(await stillDriving(run, producerId), true);
+
+  await stopRun(run);
+  assert.equal(await stillDriving(run, producerId), false, "crucible stop during the wait");
+
+  // `crucible start` after the stop: the run is running again, under another runner.
+  await setRunState(run.runDir, "running");
+  await recordRunner(run.runDir, spawnSync("/usr/bin/true").pid!);
+  await updateProducer(run.runDir, producerId, { state: "ready" });
+  assert.equal(await stillDriving(run, producerId), false, "the old runner must not relaunch under the new one");
+});
+
+test("the network probe tells a listening port from a closed one", async (t) => {
+  const server = createServer((socket) => socket.end());
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { port } = server.address() as { port: number };
+  assert.equal(await reachable({ host: "127.0.0.1", port }), true);
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  assert.equal(await reachable({ host: "127.0.0.1", port }, 1_000), false);
 });

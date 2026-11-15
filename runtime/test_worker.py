@@ -107,6 +107,30 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
             record = json.loads((Path(root) / f"{guest('a')}.json").read_text())
             self.assertEqual(record["cleanupError"], "still there")
 
+    async def test_an_older_crucibles_slots_count_and_its_dead_owners_are_cleaned_up(self):
+        with tempfile.TemporaryDirectory() as root:
+            legacy = Path(root) / "harbor"
+            legacy.mkdir()
+            (legacy / "pool.lock").touch()
+            (legacy / "capacity.json").write_text("2")
+            held = (legacy / "slot-0.lock").open("a+")
+            worker.fcntl.flock(held, worker.fcntl.LOCK_EX | worker.fcntl.LOCK_NB)
+            (legacy / "slot-0.json").write_text(json.dumps({"name": guest("a"), "pid": 1}))
+            (legacy / "slot-1.lock").touch()
+            (legacy / "slot-1.json").write_text(json.dumps({"name": guest("b"), "pid": 1}))
+            admission = worker.Admission(Path(root) / "guests")
+            with patch.object(worker, "remove_owned", new_callable=AsyncMock) as remove:
+                queued = asyncio.create_task(admission.acquire(guest("c"), 6144, 1, 16384, "new"))
+                await asyncio.sleep(0.2)
+                self.assertFalse(queued.done(), "a slot an older Crucible holds is a running guest")
+                remove.assert_awaited_once_with(guest("b"))
+                held.close()
+                await asyncio.wait_for(queued, 3)
+            # Slot 0 was let go without its record, as a worker that died would; both owners are cleaned up.
+            self.assertEqual(sorted(path.name for path in legacy.glob("*.json")), ["capacity.json"])
+            self.assertEqual(remove.await_count, 2)
+            admission.release(True)
+
     async def test_refuses_unowned_cleanup_names(self):
         with self.assertRaisesRegex(ValueError, "Invalid owned"):
             await worker.remove_owned("user-database")

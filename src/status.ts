@@ -126,7 +126,10 @@ function progress(agent: ProducerStatus, timeoutMs: number, place: number | "up"
 
 function liveStatus(producer: ProducerStatus, timeoutMs: number, place: number | "up" | null): string {
   if (producer.state === "complete" && producer.timedOut) return "complete (timed out)";
-  if (producer.state === "ready" && producer.relaunchAt) return `relaunching in ${duration(Date.parse(producer.relaunchAt) - Date.now())}`;
+  if (producer.state === "ready" && producer.relaunchAt) {
+    const wait = Date.parse(producer.relaunchAt) - Date.now();
+    return wait > 0 ? `relaunching in ${duration(wait)}` : "relaunching once the network is up";
+  }
   if (producer.state !== "running") return producer.state;
   const health = agentHealth(producer, timeoutMs);
   if (health === "preparing") return typeof place === "number" ? `queued (${ordinal(place)} in line)` : place === "up" ? "preparing guest" : "waiting / preparing";

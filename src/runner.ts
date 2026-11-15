@@ -1,5 +1,6 @@
 import { mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { authProblem, prepareRuntimeDirectories } from "./adapters.js";
 import { BROWSER_MEMORY_GUIDANCE, executeAgent, holdSystemAwake, processMatches, processStartTime, runSetup, terminateProcessGroup, type AgentExecutionResult } from "./agent.js";
@@ -44,6 +45,7 @@ export async function startRun(run: ResolvedRun): Promise<void> {
 
   await setRunState(run.runDir, "running");
   await recordRunner(run.runDir);
+  await keepAwake();
   try {
     const results = await Promise.all(pending.map(async (producerId) => ({ producerId, error: await produce(run, producerId) })));
     if ((await readRunState(run.runDir)).state === "stopped") return;
@@ -64,28 +66,63 @@ export async function startRun(run: ResolvedRun): Promise<void> {
   }
 }
 
-/** Pause before an automatic relaunch, so a gateway or network hiccup has passed. */
+/** The least pause before an automatic relaunch, so a gateway or network hiccup can pass. */
 export const RELAUNCH_DELAY_MS = 60_000;
+/** After the pause, how long the relaunch waits for the network to come back before it goes ahead anyway. */
+const NETWORK_WAIT_MS = 15 * 60_000;
+const RELAUNCH_POLL_MS = 5_000;
+/** Any host a producer needs is out of reach when this one is: the default provider, on its TLS port. */
+const NETWORK_PROBE = { host: "api.anthropic.com", port: 443 };
 
 /**
  * One producer, relaunched once by the runner itself when the environment
  * failed it: the guest, its network during setup, or the inference gateway. The
  * relaunch is the same one `crucible start` does. A producer that failed on its
- * own work is not relaunched.
+ * own work is not relaunched, and neither is one that was stopped.
  */
 async function produce(run: ResolvedRun, producerId: string): Promise<string | null> {
   const failure = await relaunchOnce(() => runProducer(run, producerId), async (first) => {
-    const time = new Date().toISOString();
-    await appendRunEvent(run.runDir, { time, producer: producerId, kind: "producer.relaunched", summary: first.message });
+    if (!await stillDriving(run, producerId)) return false;
+    const relaunchAt = new Date(Date.now() + RELAUNCH_DELAY_MS).toISOString();
     // Waiting to start again, so the run still reads as at work.
-    await updateProducer(run.runDir, producerId, { state: "ready", relaunchAt: new Date(Date.now() + RELAUNCH_DELAY_MS).toISOString() });
-    process.stderr.write(`${producerId}: infrastructure failure, relaunching once in ${RELAUNCH_DELAY_MS / 1000}s: ${firstLine(first.message)}\n`);
-    await new Promise((resolve) => setTimeout(resolve, RELAUNCH_DELAY_MS));
-    if (await producerStopped(run, producerId)) return false;
+    await updateProducer(run.runDir, producerId, { state: "ready", relaunchAt });
+    process.stderr.write(`${producerId}: infrastructure failure, relaunching once the network is up, in ${RELAUNCH_DELAY_MS / 1000}s at the earliest: ${firstLine(first.message)}\n`);
+    if (!await waitToRelaunch(run, producerId, Date.parse(relaunchAt))) return false;
+    await appendRunEvent(run.runDir, { time: new Date().toISOString(), producer: producerId, kind: "producer.relaunched", summary: first.message });
     await prepareLaunch(run, producerId);
     return true;
   });
   return failure?.message ?? null;
+}
+
+/**
+ * Waits out the pause, then for the network, giving up at once when the run is
+ * stopped or another runner takes it over. Returns whether to relaunch.
+ */
+async function waitToRelaunch(run: ResolvedRun, producerId: string, earliest: number): Promise<boolean> {
+  const deadline = earliest + NETWORK_WAIT_MS;
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, RELAUNCH_POLL_MS));
+    if (!await stillDriving(run, producerId)) return false;
+    if (Date.now() < earliest) continue;
+    if (Date.now() >= deadline || await reachable(NETWORK_PROBE)) return true;
+  }
+}
+
+/** This runner still owns the run and the producer was not stopped: `crucible stop` then `start` hands it to a new runner. */
+export async function stillDriving(run: ResolvedRun, producerId: string): Promise<boolean> {
+  const view = await readRunState(run.runDir);
+  return view.state === "running" && view.runner?.pid === process.pid && view.producers[producerId]?.state !== "stopped";
+}
+
+export function reachable(address: { host: string; port: number }, timeoutMs = 5_000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ ...address, timeout: timeoutMs });
+    const done = (up: boolean) => { socket.destroy(); resolve(up); };
+    socket.once("connect", () => done(true));
+    socket.once("timeout", () => done(false));
+    socket.once("error", () => done(false));
+  });
 }
 
 /** Why a producer failed, and whether the environment rather than the producer is to blame. */
@@ -103,11 +140,6 @@ export async function relaunchOnce(
   if (!first?.infrastructure || !await prepare(first)) return first;
   const second = await launch();
   return second && { ...second, message: `${second.message} (after one automatic relaunch)` };
-}
-
-async function producerStopped(run: ResolvedRun, producerId: string): Promise<boolean> {
-  const view = await readRunState(run.runDir);
-  return view.state === "stopped" || view.producers[producerId]?.state === "stopped";
 }
 
 function firstLine(text: string): string {
@@ -182,6 +214,20 @@ export async function agentChecks(agents: Iterable<AgentName>): Promise<StartChe
   return checks;
 }
 
+let awake = false;
+
+/**
+ * Keeps the Mac from idle sleep for as long as this runner lives: through every
+ * producer, the queue, the pause before a relaunch, and the judge. A Mac asleep
+ * on battery runs its guests only in seconds-long dark wakes, so they lose DNS,
+ * miss their vsock deadlines, and fail to stop.
+ */
+export async function keepAwake(): Promise<void> {
+  if (awake) return;
+  await holdSystemAwake(process.pid);
+  awake = true;
+}
+
 /** Register the worker before it queues or boots so stop also cancels startup. */
 export async function openAgentSession(run: ResolvedRun, id: string, directory: string, agent: AgentName): Promise<HarborSession> {
   const runtime = runtimeFor(run.config);
@@ -198,7 +244,6 @@ export async function openAgentSession(run: ResolvedRun, id: string, directory: 
         process.kill(pid, "SIGTERM");
         throw new UserError("Stopped by user");
       }
-      await holdSystemAwake(pid);
     },
   });
   try {
@@ -349,7 +394,8 @@ async function launchProducer(run: ResolvedRun, producerId: string): Promise<Pro
     wallTimeMs: Date.parse(result.completedAt) - Date.parse(result.startedAt),
     usage: result.usage,
   });
-  return outcome.error ? { message: outcome.error, infrastructure: gatewayFailure(result.terminalSummary) } : null;
+  // A producer that ran out of time spent its budget; a relaunch would not be the same comparison.
+  return outcome.error ? { message: outcome.error, infrastructure: !result.timedOut && gatewayFailure(result.terminalSummary) } : null;
 }
 
 /**

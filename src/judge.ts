@@ -14,7 +14,7 @@ import { MATERIAL_FILE } from "./prepare.js";
 import { recordReusableInputs } from "./reuse.js";
 import { publishReportAssets } from "./report-assets.js";
 import type { ServedOutput } from "./serve.js";
-import { openAgentSession } from "./runner.js";
+import { keepAwake, openAgentSession } from "./runner.js";
 import { prepareRuntimeDirectories } from "./adapters.js";
 import { publishShots, shotsPrompt } from "./shots.js";
 import { appendRunEvent, readRunState, resetJudge, setRunState, trackAgent, updateJudge } from "./state.js";
@@ -36,6 +36,7 @@ export async function judgeRun(run: ResolvedRun): Promise<void> {
     throw new UserError(`Run must have complete outputs before judging; current state is ${state.state}`);
   }
 
+  await keepAwake();
   const producerIds = Object.keys(run.assignment.arms);
   if (producerIds.length !== run.config.arms.length) throw new UserError(`Judging needs one output per arm; the run has ${producerIds.length} for ${run.config.arms.length} arms`);
   const letters = judgeLetters(producerIds.length);
