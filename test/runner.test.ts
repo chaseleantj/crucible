@@ -103,7 +103,7 @@ test("failures are classified by where they came from", () => {
   assert.equal(isInfrastructureFailure(new UserError("Guest ran out of memory")), false);
 });
 
-test("status calls a running run whose runner died dead, and shows where its guests are in the Mac-wide queue", async (t) => {
+test("status calls a running run whose runner died dead, and shows which of its guests wait for a slot", async (t) => {
   const { run } = await prepareFixture(t);
   const [first, second] = Object.keys(run.assignment.arms) as [string, string];
   await setRunState(run.runDir, "running");
@@ -113,16 +113,16 @@ test("status calls a running run whose runner died dead, and shows where its gue
   await updateProducer(run.runDir, second, { state: "running", pid: process.pid });
   const now = Date.now() / 1000;
   const queue = {
-    budgetMb: 16384,
-    running: [{ name: "crucible-a", label: "ab-other/p-1", memoryMb: 6144, since: now - 60, leftOver: false }, { name: "crucible-b", label: `${run.runId}/${first}`, memoryMb: 6144, since: now - 30, leftOver: false }],
-    waiting: [{ name: "crucible-c", label: `${run.runId}/${second}`, memoryMb: 6144, since: now - 10, leftOver: false }],
+    capacity: 2,
+    running: [{ name: "crucible-a", label: "", since: now - 60 }, { name: "crucible-b", label: `${run.runId}/${first}`, since: now - 30 }],
+    waiting: [{ name: "crucible-c", label: `${run.runId}/${second}`, since: now - 10 }],
   };
   const live = await renderStatus(run, queue);
   assert.match(live, new RegExp(`^${run.runId}  running`));
   assert.match(live, new RegExp(`${first}\\s+preparing guest`));
-  assert.match(live, new RegExp(`${second}\\s+queued \\(1st in line\\)`));
-  assert.match(live, /Guests on this Mac: 12 GiB of 16 GiB in use/);
-  assert.match(live, /waiting \(1st in line\)/);
+  assert.match(live, new RegExp(`${second}\\s+waiting for a guest slot`));
+  assert.match(live, /Guest slots on this Mac: 2 of 2 in use, 1 waiting/);
+  assert.match(live, /an older Crucible\s+running/);
 
   // Waiting out the pause before an automatic relaunch is still work in progress, not an interrupted run.
   await updateProducer(run.runDir, second, { state: "ready", relaunchAt: new Date(Date.now() + 45_000).toISOString() });

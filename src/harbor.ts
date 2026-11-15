@@ -7,14 +7,13 @@ import { promisify } from "node:util";
 import { processExists } from "./agent.js";
 import { RUNNER_ROOT } from "./paths.js";
 import type { StartCheck } from "./types.js";
-import { loadUserConfig } from "./user-config.js";
 
 const RUNTIME = join(RUNNER_ROOT, "runtime");
 const PYTHON = join(homedir(), ".local", "share", "crucible", "harbor", "venv", "bin", "python");
 /** The worker's own cleanup, a stop and then a forced kill and delete, finishes well inside this. */
 const CLOSE_TIMEOUT_MS = 120_000;
-/** Where every Crucible process of this user queues its guests; worker.py's Admission owns the layout. */
-export const GUEST_QUEUE = join(homedir(), ".local", "state", "crucible", "guests");
+/** The guest slot pool every Crucible process of this user shares; worker.py's Slot owns it and its layout. */
+const GUEST_SLOTS = join(homedir(), ".local", "state", "crucible", "harbor");
 
 export interface HarborOptions {
   workspace: string;
@@ -220,9 +219,7 @@ export async function openHarbor(options: HarborOptions): Promise<HarborSession>
     await options.onStarted?.({ pid: session.pid });
     options.signal?.throwIfAborted();
     const { signal: _signal, onStarted: _onStarted, ...request } = options;
-    const ready = await session.request<{ workspace: string; hostAddress: string; name: string; metadata?: Record<string, unknown> }>("start", {
-      ...request, queue: GUEST_QUEUE, budgetMb: loadUserConfig().values.guestMemoryMb,
-    });
+    const ready = await session.request<{ workspace: string; hostAddress: string; name: string; metadata?: Record<string, unknown> }>("start", request);
     session.hostAddress = ready.hostAddress;
     session.name = ready.name;
     session.metadata = ready.metadata ?? {};
@@ -235,33 +232,32 @@ export async function openHarbor(options: HarborOptions): Promise<HarborSession>
   }
 }
 
-export interface QueuedGuest {
+export interface GuestSlot {
   name: string;
+  /** Who the guest is for: run id and agent id. Empty for a guest an older Crucible started. */
   label: string;
-  memoryMb: number;
-  /** When it joined the line, or started; seconds since the epoch. */
+  /** When it took its slot, or began waiting for one; seconds since the epoch. */
   since: number;
-  /** Its worker is gone but the VM could not be removed yet; it still counts against the budget. */
-  leftOver: boolean;
 }
 
-/** The Mac-wide guest queue as `crucible status` shows it: the guests holding memory, then the line. */
-export function guestQueue(directory = GUEST_QUEUE): { running: QueuedGuest[]; waiting: QueuedGuest[]; budgetMb: number } {
-  const read = (suffix: string) => {
-    let names: string[];
-    try { names = readdirSync(directory).filter((name) => name.endsWith(suffix)); }
-    catch { return []; }
-    return names.flatMap((name) => {
-      try {
-        const entry = JSON.parse(readFileSync(join(directory, name), "utf8")) as Omit<QueuedGuest, "leftOver"> & { pid: number };
-        return [{ name: entry.name, label: entry.label, memoryMb: entry.memoryMb, since: entry.since, leftOver: !processExists(entry.pid), pid: entry.pid }];
-      } catch { return []; }
-    }).sort((a, b) => a.since - b.since || a.name.localeCompare(b.name));
+/**
+ * The machine-wide slot pool as `crucible status` shows it: the guests holding
+ * a slot, and those waiting for one, oldest first. Waiting guests are not
+ * served in this order; whichever asks first after a slot frees takes it.
+ */
+export function guestSlots(directory = GUEST_SLOTS): { capacity: number | null; running: GuestSlot[]; waiting: GuestSlot[] } {
+  let names: string[];
+  try { names = readdirSync(directory); }
+  catch { return { capacity: null, running: [], waiting: [] }; }
+  const read = (name: string): GuestSlot | null => {
+    try {
+      const entry = JSON.parse(readFileSync(join(directory, name), "utf8")) as Partial<GuestSlot> & { name: string; pid: number };
+      return processExists(entry.pid) ? { name: entry.name, label: entry.label ?? "", since: entry.since ?? 0 } : null;
+    } catch { return null; }
   };
-  const strip = ({ pid: _pid, ...guest }: QueuedGuest & { pid: number }): QueuedGuest => guest;
-  return {
-    running: read(".json").map(strip),
-    waiting: read(".waiting").filter((guest) => !guest.leftOver).map(strip),
-    budgetMb: loadUserConfig().values.guestMemoryMb,
-  };
+  const live = (pattern: RegExp) => names.filter((name) => pattern.test(name)).map(read)
+    .filter((guest): guest is GuestSlot => guest !== null).sort((a, b) => a.since - b.since);
+  let capacity: number | null = null;
+  try { capacity = JSON.parse(readFileSync(join(directory, "capacity.json"), "utf8")) as number; } catch { /* no guest has started yet */ }
+  return { capacity, running: live(/^slot-\d+\.json$/), waiting: live(/^waiting-.+\.json$/) };
 }

@@ -1,4 +1,4 @@
-"""One Harbor VM per parent session, admitted through a queue shared by every Crucible process of this user."""
+"""One Harbor VM and one machine-wide execution slot per parent session."""
 import asyncio
 import base64
 import codecs
@@ -18,9 +18,9 @@ import time
 import uuid
 
 RUNTIME = Path(__file__).resolve().parent
+STATE = Path.home() / ".local/state/crucible/harbor"
 GUEST_WORKSPACE = "/workspace"
 CLEANUP_SECONDS = 20
-CLEANUP_RETRY_SECONDS = 60
 OUTPUT_READ_TIMEOUT_SECONDS = 30
 OUTPUT_READ_ATTEMPTS = 3
 OUTPUT_READ_RETRY_SECONDS = 1
@@ -50,9 +50,9 @@ async def container_command(*args):
 
 
 async def remove_owned(name):
-    """Kills and deletes a guest this queue owns; a guest that will not stop is killed, not waited on."""
+    """Kills and deletes a VM this pool owns; a guest that will not stop is killed, not waited on."""
     if not OWNED_NAME.fullmatch(name):
-        raise ValueError("Invalid owned VM name in guest record")
+        raise ValueError("Invalid owned VM name in slot record")
     await container_command("kill", name)
     code, _, _ = await container_command("rm", "--force", name)
     if code:
@@ -66,14 +66,11 @@ async def remove_owned(name):
                 return any(contains_name(item) for item in value)
             return value == name
         if contains_name(json.loads(listing)):
-            raise RuntimeError(f"Could not remove VM {name}; it is left for the next guest admission to clean up")
+            raise RuntimeError(f"Could not remove owned VM {name}; slot retained for recovery")
 
 
-def try_lock(path, create=True):
-    try:
-        handle = path.open("a+" if create else "r")
-    except FileNotFoundError:
-        return None
+def try_lock(path):
+    handle = path.open("a+")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return handle
@@ -82,154 +79,83 @@ def try_lock(path, create=True):
         return None
 
 
-def lock_held(path):
-    handle = try_lock(path, create=False)
-    if handle is None:
-        return path.exists()
-    handle.close()
-    return False
-
-
 def write_json(path, value):
-    temporary = path.with_name(path.name + ".tmp")
+    temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value))
     temporary.replace(path)
 
 
-def process_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-class Admission:
-    """This guest's place in the queue every Crucible process of this user shares.
-
-    A guest starts once it is first in line, fewer guests are running than its run
-    allows (runtime.concurrency), and their memory plus its own fits the Mac's guest
-    budget. A running guest holds an flock on <name>.lock for its whole life and
-    describes itself in <name>.json; a waiting one leaves <name>.waiting. A record
-    whose lock nobody holds belongs to a worker that died or could not remove its
-    VM: the next admission removes that VM, and until it can, the VM still counts.
-    """
-
-    def __init__(self, state):
-        self.state = Path(state)
+class Slot:
+    def __init__(self, state=STATE):
+        self.state = state
         self.handle = None
         self.record = None
 
-    async def acquire(self, name, memory_mb, concurrency, budget_mb, label):
-        for field, value in (("Memory", memory_mb), ("Concurrency", concurrency), ("Guest memory budget", budget_mb)):
-            if not isinstance(value, int) or value < 1:
-                raise ValueError(f"{field} must be a positive integer")
+    async def acquire(self, capacity, name, label=""):
+        if not isinstance(capacity, int) or capacity < 1:
+            raise ValueError("Concurrency must be a positive integer")
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
-        entry = {"name": name, "pid": os.getpid(), "memoryMb": memory_mb, "label": label, "since": time.time()}
-        ticket = self.state / f"{name}.waiting"
-        write_json(ticket, entry)
+        # While it waits, a guest leaves a ticket so `crucible status` can say so.
+        for stale in self.state.glob("waiting-*.json"):
+            try:
+                os.kill(json.loads(stale.read_text())["pid"], 0)
+            except ProcessLookupError:
+                stale.unlink(missing_ok=True)
+            except (OSError, ValueError, KeyError):
+                pass
+        ticket = self.state / f"waiting-{name}.json"
+        write_json(ticket, {"name": name, "pid": os.getpid(), "label": label, "since": time.time()})
         try:
-            while True:
-                guard = try_lock(self.state / "queue.lock")
-                if guard is None:
-                    await asyncio.sleep(0.1)
-                    continue
-                try:
-                    running = await self.running(memory_mb)
-                    line = self.waiting()
-                    used = sum(guest["memoryMb"] for guest in running)
-                    first = not line or line[0]["name"] == name
-                    # A guest larger than the budget may still run alone, or it would wait forever.
-                    if first and (not running or (len(running) < concurrency and used + memory_mb <= budget_mb)):
-                        handle = try_lock(self.state / f"{name}.lock")
-                        self.record = self.state / f"{name}.json"
-                        write_json(self.record, {**entry, "since": time.time()})
-                        self.handle = handle
-                        return
-                finally:
-                    guard.close()
-                await asyncio.sleep(0.5)
+            await self.wait_for_slot(capacity, name, label)
         finally:
             ticket.unlink(missing_ok=True)
 
-    def waiting(self):
-        """Guests in line, oldest first; a ticket whose worker died leaves the line."""
-        line = []
-        for path in self.state.glob("*.waiting"):
-            try:
-                entry = json.loads(path.read_text())
-            except (FileNotFoundError, json.JSONDecodeError):
+    async def wait_for_slot(self, capacity, name, label):
+        while True:
+            guard = try_lock(self.state / "pool.lock")
+            if guard is None:
+                await asyncio.sleep(0.1)
                 continue
-            if process_alive(entry["pid"]):
-                line.append(entry)
-            else:
-                path.unlink(missing_ok=True)
-        return sorted(line, key=lambda entry: (entry["since"], entry["name"]))
-
-    async def running(self, memory_mb):
-        """Every guest that holds memory now, removing the VMs of dead owners where it can."""
-        guests = await self.legacy(memory_mb)
-        for path in self.state.glob("*.json"):
+            available = []
             try:
-                entry = json.loads(path.read_text())
-            except (FileNotFoundError, json.JSONDecodeError):
-                continue
-            lock = self.state / f"{entry['name']}.lock"
-            if lock_held(lock) or not await self.recover(path, entry):
-                guests.append(entry)
-        return guests
-
-    async def legacy(self, memory_mb):
-        """Guests of the slot pool this queue replaced, in the sibling harbor/ folder.
-
-        An older Crucible still running counts: each slot it holds is a guest of
-        this one's size, since its records name no memory. A dead owner's VM is
-        removed with its record. The folder itself stays, because an older worker
-        waiting for a slot fails if it vanishes; delete it once no older Crucible runs.
-        """
-        folder = self.state.parent / "harbor"
-        guard = try_lock(folder / "pool.lock", create=False)
-        if guard is None:
-            # Absent, or an older worker is admitting a guest now: count what it holds, recover nothing.
-            held = [lock for lock in folder.glob("slot-*.lock") if lock_held(lock)] if folder.exists() else []
-            return [{"name": lock.stem, "memoryMb": memory_mb, "label": "older Crucible"} for lock in held]
-        try:
-            guests = []
-            for lock in sorted(folder.glob("slot-*.lock")):
-                record = lock.with_suffix(".json")
-                if lock_held(lock):
-                    guests.append({"name": lock.stem, "memoryMb": memory_mb, "label": "older Crucible"})
-                elif record.exists():
-                    try:
+                config = self.state / "capacity.json"
+                previous = json.loads(config.read_text()) if config.exists() else capacity
+                busy = False
+                for index in range(max(previous, capacity)):
+                    handle = try_lock(self.state / f"slot-{index}.lock")
+                    if handle is None:
+                        busy = True
+                    else:
+                        available.append((index, handle))
+                if previous != capacity and busy:
+                    raise RuntimeError(f"Harbor pool already has capacity {previous}; cannot change to {capacity} while VMs are active")
+                if not busy:
+                    # Recover every unlocked prior owner, including slots above a reduced limit.
+                    for index, _ in available:
+                        record = self.state / f"slot-{index}.json"
+                        if record.exists():
+                            await remove_owned(json.loads(record.read_text())["name"])
+                            record.unlink()
+                write_json(config, capacity)
+                for index, handle in available:
+                    if index >= capacity:
+                        continue
+                    record = self.state / f"slot-{index}.json"
+                    if record.exists():
                         await remove_owned(json.loads(record.read_text())["name"])
-                        record.unlink()
-                    except Exception as error:
-                        print(f"Guest from an older Crucible is still left over: {error}", file=sys.stderr)
-                        guests.append({"name": lock.stem, "memoryMb": memory_mb, "label": "older Crucible"})
-            return guests
-        finally:
-            guard.close()
-
-    async def recover(self, path, entry):
-        if time.time() - entry.get("cleanupAttemptedAt", 0) < CLEANUP_RETRY_SECONDS:
-            return False
-        try:
-            await remove_owned(entry["name"])
-        except Exception as error:
-            print(f"Guest {entry['name']} is still left over: {error}", file=sys.stderr)
-            write_json(path, {**entry, "cleanupAttemptedAt": time.time(), "cleanupError": str(error)})
-            return False
-        path.unlink(missing_ok=True)
-        (self.state / f"{entry['name']}.lock").unlink(missing_ok=True)
-        return True
+                    write_json(record, {"name": name, "pid": os.getpid(), "label": label, "since": time.time()})
+                    self.handle, self.record = handle, record
+                    return
+            finally:
+                for _, handle in available:
+                    if handle is not self.handle:
+                        handle.close()
+                guard.close()
+            await asyncio.sleep(0.2)
 
     def release(self, clean):
-        """A clean release frees the guest's memory; otherwise its record stays for the next admission to clean up."""
         if self.record and clean:
             self.record.unlink(missing_ok=True)
-            (self.state / self.record.name.replace(".json", ".lock")).unlink(missing_ok=True)
         if self.handle:
             self.handle.close()
             self.handle = None
@@ -386,7 +312,7 @@ class Worker:
         self.environment = None
         self.workspace = None
         self.name = "crucible-" + uuid.uuid4().hex
-        self.admission = None
+        self.slot = Slot()
         self.scratch = tempfile.TemporaryDirectory(prefix="crucible-harbor-")
         self.host_address = None
         self.memory_limit = None
@@ -406,8 +332,7 @@ class Worker:
         AppleContainerEnvironment.preflight()
         self.workspace = Path(request["workspace"]).resolve(strict=True)
         validate_upload(self.workspace)
-        self.admission = Admission(request["queue"])
-        await self.admission.acquire(self.name, request["memoryMb"], request["maxConcurrent"], request["budgetMb"], request.get("label", ""))
+        await self.slot.acquire(request["maxConcurrent"], self.name, request.get("label", ""))
         return await asyncio.wait_for(self.boot(request), 600)
 
     async def boot(self, request):
@@ -603,8 +528,7 @@ class Worker:
                 await remove_owned(self.name)
                 clean = True
         finally:
-            if self.admission:
-                self.admission.release(clean)
+            self.slot.release(clean)
             self.scratch.cleanup()
 
 

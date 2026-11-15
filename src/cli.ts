@@ -18,7 +18,6 @@ import { isRunId, listRuns, loadRun, loadRunLocation } from "./run.js";
 import { agentChecks, startRun, stopRun } from "./runner.js";
 import { harborChecks } from "./harbor.js";
 import { renderSeries, renderSeriesIndex, resultCell } from "./series.js";
-import { readRunState } from "./state.js";
 import { renderStatus, statusJson, table, watchStatus } from "./status.js";
 import { checkArchive, scanExperiments } from "./store.js";
 import { AGENTS, type AgentName, type ResolvedRun, type ShotIndex } from "./types.js";
@@ -94,8 +93,7 @@ async function main(args: string[]): Promise<void> {
     const run = isRunId(target) ? await loadRun(target) : await prepareRun(await loadConfig(target));
     if (!isRunId(target)) stdout.write(`Prepared ${run.runId}\n`);
     if (detach) return launchDetached(run, ["run", run.runId, ...(archive ? [] : ["--no-archive"])]);
-    await startRun(run);
-    if ((await readRunState(run.runDir)).state === "stopped") {
+    if (await startRun(run) === "stopped") {
       stdout.write(`Stopped ${run.runId}. Continue it with: crucible run ${run.runId}\n`);
       return;
     }
@@ -133,8 +131,7 @@ async function main(args: string[]): Promise<void> {
   }
   if (command === "start") {
     rejectOptions(options);
-    await startRun(run);
-    if ((await readRunState(run.runDir)).state === "stopped") {
+    if (await startRun(run) === "stopped") {
       stdout.write(`Stopped ${run.runId}. Relaunch its arms with: crucible start ${run.runId}\n`);
       return;
     }

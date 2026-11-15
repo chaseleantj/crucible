@@ -2,15 +2,15 @@ import { watch } from "node:fs";
 import { join } from "node:path";
 import { armChanges } from "./baseline.js";
 import { processMatches } from "./agent.js";
-import { guestQueue } from "./harbor.js";
+import { guestSlots } from "./harbor.js";
 import { agentHealth, elapsedMs, runActive } from "./health.js";
 import { readRunState } from "./state.js";
 import type { ProducerStatus, ResolvedRun, RunView } from "./types.js";
 
-export async function renderStatus(run: ResolvedRun, queue: GuestQueue = guestQueue()): Promise<string> {
+export async function renderStatus(run: ResolvedRun, slots: Slots = guestSlots()): Promise<string> {
   const view = await readRunState(run.runDir);
   const budget = run.config.producer.timeoutMs;
-  const place = queuePlace(run, queue);
+  const place = slotOf(run, slots);
   const rows = await Promise.all(Object.entries(view.producers).map(async ([id, producer]) => {
     const changed = await changedFiles(run, id);
     const budgetCell = producer.startedAt ? `${duration(elapsedMs(producer))} / ${duration(budget)}` : "—";
@@ -32,61 +32,56 @@ export async function renderStatus(run: ResolvedRun, queue: GuestQueue = guestQu
     : view.state === "running" && !view.runner && !runActive(view)
       ? [`No agent is at work: the runner was interrupted. Mark the run stopped with crucible stop ${run.runId}, then start it again.`]
       : [];
-  const showQueue = runActive(view) && queue.running.length + queue.waiting.length > 0;
+  const showSlots = runActive(view) && slots.running.length + slots.waiting.length > 0;
   return [
     `${run.runId}  ${dead ? "dead" : view.state}`,
     table(["agent", "state", "elapsed / budget", "last activity", "tools", "changed"], rows),
     ...(errors.length > 0 ? [errors.join("\n")] : []),
     ...interrupted,
-    ...(showQueue ? [renderQueue(queue)] : []),
+    ...(showSlots ? [renderSlots(slots)] : []),
   ].join("\n\n");
 }
 
-export async function statusJson(run: ResolvedRun, queue: GuestQueue = guestQueue()): Promise<string> {
+export async function statusJson(run: ResolvedRun, slots: Slots = guestSlots()): Promise<string> {
   const view = await readRunState(run.runDir);
   const budget = run.config.producer.timeoutMs;
-  const place = queuePlace(run, queue);
+  const place = slotOf(run, slots);
   const producers = Object.fromEntries(await Promise.all(Object.entries(view.producers).map(async ([id, producer]) => [id, {
     ...progress(producer, budget, place(id)),
     changedFiles: await changedFiles(run, id),
   }])));
   const judge = view.judge && run.config.judge ? progress(view.judge, run.config.judge.timeoutMs, place(JUDGE)) : undefined;
   const dead = await runnerDead(view);
-  return JSON.stringify({ runId: run.runId, state: view.state, ...(dead ? { runnerDead: true } : {}), producers, ...(judge ? { judge } : {}), guests: queue }, null, 2);
+  return JSON.stringify({ runId: run.runId, state: view.state, ...(dead ? { runnerDead: true } : {}), producers, ...(judge ? { judge } : {}), guestSlots: slots }, null, 2);
 }
 
-type GuestQueue = ReturnType<typeof guestQueue>;
+type Slots = ReturnType<typeof guestSlots>;
 
 /** A run marked running whose recorded runner process is gone: nothing will finish it. */
 async function runnerDead(view: RunView): Promise<boolean> {
   return view.state === "running" && !!view.runner && !await processMatches(view.runner.pid, view.runner.processStartedAt);
 }
 
-/** The judge queues under a fresh j-<hex> id that the run record does not keep, so its guest is matched by prefix. */
+/** The judge takes its slot under a fresh j-<hex> id that the run record does not keep, so its guest is matched by prefix. */
 const JUDGE = "j-";
 
-/** Where an agent of this run stands in the Mac-wide guest queue: waiting (1 is next), up, or not there. */
-function queuePlace(run: ResolvedRun, queue: GuestQueue): (agentId: string) => number | "up" | null {
+/** Whether an agent of this run is waiting for a guest slot, holds one, or neither. */
+function slotOf(run: ResolvedRun, slots: Slots): (agentId: string) => "waiting" | "up" | null {
   return (agentId) => {
     const matches = (label: string) => agentId === JUDGE ? label.startsWith(`${run.runId}/j-`) : label === `${run.runId}/${agentId}`;
-    const waiting = queue.waiting.findIndex((guest) => matches(guest.label));
-    if (waiting >= 0) return waiting + 1;
-    return queue.running.some((guest) => matches(guest.label)) ? "up" : null;
+    if (slots.waiting.some((guest) => matches(guest.label))) return "waiting";
+    return slots.running.some((guest) => matches(guest.label)) ? "up" : null;
   };
 }
 
-function renderQueue(queue: GuestQueue): string {
-  const usedMb = queue.running.reduce((total, guest) => total + guest.memoryMb, 0);
-  const gib = (mb: number) => `${Math.round(mb / 102.4) / 10} GiB`;
+function renderSlots(slots: Slots): string {
+  const age = (seconds: number) => seconds ? since(new Date(seconds * 1000).toISOString()) : "—";
   const rows = [
-    ...queue.running.map((guest) => [guest.label || guest.name, guest.leftOver ? "left over, awaiting cleanup" : "running", gib(guest.memoryMb), since(new Date(guest.since * 1000).toISOString())]),
-    ...queue.waiting.map((guest, index) => [guest.label || guest.name, `waiting (${ordinal(index + 1)} in line)`, gib(guest.memoryMb), since(new Date(guest.since * 1000).toISOString())]),
+    ...slots.running.map((guest) => [guest.label || "an older Crucible", "running", age(guest.since)]),
+    ...slots.waiting.map((guest) => [guest.label, "waiting for a slot", age(guest.since)]),
   ];
-  return [`Guests on this Mac: ${gib(usedMb)} of ${gib(queue.budgetMb)} in use`, table(["guest", "state", "memory", "since"], rows)].join("\n");
-}
-
-function ordinal(value: number): string {
-  return value === 1 ? "1st" : value === 2 ? "2nd" : value === 3 ? "3rd" : `${value}th`;
+  const capacity = slots.capacity === null ? "" : ` of ${slots.capacity}`;
+  return [`Guest slots on this Mac: ${slots.running.length}${capacity} in use, ${slots.waiting.length} waiting`, table(["guest", "state", "since"], rows)].join("\n");
 }
 
 export async function watchStatus(run: ResolvedRun): Promise<void> {
@@ -113,9 +108,9 @@ export async function watchStatus(run: ResolvedRun): Promise<void> {
   });
 }
 
-function progress(agent: ProducerStatus, timeoutMs: number, place: number | "up" | null) {
+function progress(agent: ProducerStatus, timeoutMs: number, slot: "waiting" | "up" | null) {
   return {
-    state: liveStatus(agent, timeoutMs, place),
+    state: liveStatus(agent, timeoutMs, slot),
     elapsedSeconds: agent.startedAt ? Math.floor(elapsedMs(agent) / 1000) : null,
     timeoutSeconds: Math.floor(timeoutMs / 1000),
     silentSeconds: agent.lastActivityAt ? Math.floor((Date.now() - Date.parse(agent.lastActivityAt)) / 1000) : null,
@@ -124,7 +119,7 @@ function progress(agent: ProducerStatus, timeoutMs: number, place: number | "up"
   };
 }
 
-function liveStatus(producer: ProducerStatus, timeoutMs: number, place: number | "up" | null): string {
+function liveStatus(producer: ProducerStatus, timeoutMs: number, slot: "waiting" | "up" | null): string {
   if (producer.state === "complete" && producer.timedOut) return "complete (timed out)";
   if (producer.state === "ready" && producer.relaunchAt) {
     const wait = Date.parse(producer.relaunchAt) - Date.now();
@@ -132,7 +127,7 @@ function liveStatus(producer: ProducerStatus, timeoutMs: number, place: number |
   }
   if (producer.state !== "running") return producer.state;
   const health = agentHealth(producer, timeoutMs);
-  if (health === "preparing") return typeof place === "number" ? `queued (${ordinal(place)} in line)` : place === "up" ? "preparing guest" : "waiting / preparing";
+  if (health === "preparing") return slot === "waiting" ? "waiting for a guest slot" : slot === "up" ? "preparing guest" : "waiting / preparing";
   return health === "working" ? "running" : health === "process missing" ? "stalled (process missing)" : health;
 }
 

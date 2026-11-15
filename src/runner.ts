@@ -18,7 +18,8 @@ import { subagentLoader, type SubagentCatalogEntry } from "./subagents.js";
 import { appendRunEvent, readRunState, recordRunner, resetProducer, setRunState, trackAgent, updateJudge, updateProducer } from "./state.js";
 import type { AgentName, ProducerStatus, ResolvedRun, StartCheck } from "./types.js";
 
-export async function startRun(run: ResolvedRun): Promise<void> {
+/** Produces every pending arm; "stopped" when the run was stopped before the outputs were complete. */
+export async function startRun(run: ResolvedRun): Promise<"produced" | "stopped"> {
   assertGuestCompatible(run.config.sandbox, run.config.nodeModules);
   const view = await readRunState(run.runDir);
   if (view.state === "running") {
@@ -48,7 +49,8 @@ export async function startRun(run: ResolvedRun): Promise<void> {
   await keepAwake();
   try {
     const results = await Promise.all(pending.map(async (producerId) => ({ producerId, error: await produce(run, producerId) })));
-    if ((await readRunState(run.runDir)).state === "stopped") return;
+    // Stopped, and maybe started again by another runner: the run is no longer this one's to finish.
+    if (!await ownsRun(run)) return "stopped";
     const failures = results.filter((result) => result.error);
     if (failures.length > 0) {
       await setRunState(run.runDir, "failed", "running");
@@ -58,10 +60,10 @@ export async function startRun(run: ResolvedRun): Promise<void> {
         `Relaunch the failed arms with: crucible start ${run.runId}`,
       ].join("\n"));
     }
-    await finishRun(run);
+    return await finishRun(run);
   } catch (error) {
     // Whatever stops this runner, the run must not stay "running" with nobody driving it.
-    await setRunState(run.runDir, "failed", "running");
+    if (await ownsRun(run)) await setRunState(run.runDir, "failed", "running");
     throw error;
   }
 }
@@ -109,10 +111,15 @@ async function waitToRelaunch(run: ResolvedRun, producerId: string, earliest: nu
   }
 }
 
-/** This runner still owns the run and the producer was not stopped: `crucible stop` then `start` hands it to a new runner. */
-export async function stillDriving(run: ResolvedRun, producerId: string): Promise<boolean> {
+/** The run is still running under this runner: `crucible stop` then `start` hands it to a new one. */
+async function ownsRun(run: ResolvedRun): Promise<boolean> {
   const view = await readRunState(run.runDir);
-  return view.state === "running" && view.runner?.pid === process.pid && view.producers[producerId]?.state !== "stopped";
+  return view.state === "running" && view.runner?.pid === process.pid;
+}
+
+/** This runner still owns the run and the producer was not stopped. */
+export async function stillDriving(run: ResolvedRun, producerId: string): Promise<boolean> {
+  return await ownsRun(run) && (await readRunState(run.runDir)).producers[producerId]?.state !== "stopped";
 }
 
 export function reachable(address: { host: string; port: number }, timeoutMs = 5_000): Promise<boolean> {
@@ -147,14 +154,15 @@ function firstLine(text: string): string {
 }
 
 /** What happens once every producer is complete: the audit, and the state that lets the judge begin. */
-async function finishRun(run: ResolvedRun): Promise<void> {
+async function finishRun(run: ResolvedRun): Promise<"produced" | "stopped"> {
   const state = (await readRunState(run.runDir)).state;
-  if (state === "stopped") return;
+  if (state === "stopped") return "stopped";
   const audit = await auditRun(run);
   await setRunState(run.runDir, "produced", state);
   if (audit.warnings.length > 0) {
     process.stderr.write(`Audit recorded ${audit.warnings.length} warning(s); they will appear in the report.\n`);
   }
+  return "produced";
 }
 
 /**

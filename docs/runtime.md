@@ -3,16 +3,13 @@
 | Setting | Default or limit | Scope |
 | --- | --- | --- |
 | Arms per experiment | 1–10 | Includes the reference arm |
-| Active VMs (`runtime.concurrency`) | 2 | Across every Crucible process of the same macOS user |
-| Guest memory on this Mac (`guestMemoryMb` in the config file) | All but a quarter of the Mac's memory, and at least 8 GiB left over | Across every Crucible process of the same macOS user |
+| Active VMs (`runtime.concurrency`) | 2 | Shared across Crucible processes under the same macOS user |
 | CPUs (`runtime.cpus`) | 2 | Per active VM |
 | Memory (`runtime.memoryMb`) | 4096 MiB (4 GiB) | Per active VM |
 | Producer timeout | 120 minutes | Per producer |
 | Judge timeout | 30 minutes | Per judge |
 
-A ten-arm experiment still runs at most two arms at once with these defaults. The remaining arms queue without starting VMs.
-
-Every guest, from every run on the Mac, joins one queue, first come first served. A guest starts when fewer guests are running than its run's `runtime.concurrency` allows and their memory plus its own fits the guest memory budget. So two runs started together share the Mac rather than each taking its full allowance, and a run with different settings waits instead of failing. On a 24 GiB Mac the budget is 16 GiB: two 6 GiB guests run, and a third waits. A guest larger than the whole budget still runs, alone. `crucible status` shows the queue while a run is at work: which guests hold memory, how much of the budget is in use, and each waiting guest's place in line. The queue lives in `~/.local/state/crucible/guests`. It replaces the slot pool in `~/.local/state/crucible/harbor`: a guest an older Crucible still runs counts against the queue, and a dead owner's VM there is removed. An older Crucible does not see this queue, so finish its runs before starting new ones, then delete that folder. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. Guests are deleted after output collection. Queue, boot, and setup time are excluded from reported agent time.
+A ten-arm experiment still runs at most two arms at once with these defaults. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. Guests are deleted after output collection. While a run is at work, `crucible status` lists the guests holding a slot and those waiting for one; a producer still waiting reads `waiting for a guest slot`. Queue, boot, and setup time are excluded from reported agent time.
 
 Set resources in the **experiment YAML**, independently of the number of arms:
 
@@ -23,9 +20,9 @@ runtime:
   memoryMb: 4096
 ```
 
-Omitted fields keep their defaults. These values must be positive integers; concurrency has no fixed software maximum. Two default VMs have 8 GiB of configured guest memory in total, plus host overhead. To change how much memory guests may take on this Mac, set `guestMemoryMb` in the config file; `crucible config` shows the value in force.
+Omitted fields keep their defaults. These values must be positive integers; concurrency has no fixed software maximum. Simultaneous runs must agree on concurrency, and a conflicting setting is rejected while slots are occupied. Two default VMs have 8 GiB of configured guest memory in total, plus host overhead.
 
-For small tasks, `cpus: 1` and `memoryMb: 2048` may suffice. Increasing concurrency to 10 asks for 40 GiB of guest memory at the default size, or 20 GiB at 2048 MiB; the guest memory budget holds the rest back until memory frees. Measure the actual workload before increasing concurrency. Crucible does not automatically choose resources based on the task.
+For small tasks, `cpus: 1` and `memoryMb: 2048` may suffice. Increasing concurrency to 10 configures 40 GiB of guest memory at the default size, or 20 GiB at 2048 MiB. Allow room for macOS, other apps, and VM overhead, and measure the actual workload before increasing concurrency. Crucible does not automatically choose resources based on the task.
 
 For browser-heavy 3D tasks, start with `memoryMb: 8192` per VM. Multiple Chromium captures using software rendering can exhaust a 4 GiB guest. Producer and judge instructions ask agents to capture sequentially and close each browser before opening the next; the memory limit below is enforced even if an agent ignores that guidance.
 
@@ -53,7 +50,7 @@ A producer that ran out of memory, timed out, or failed on its own work is not r
 
 The runner keeps the Mac from idle sleep for as long as it runs, through the queue, every producer, the wait before a relaunch, and the judge. A Mac that sleeps, as one on battery will once nothing holds it awake, runs its guests only in seconds-long dark wakes: they lose DNS, miss their deadlines to start commands, and fail to stop. For long runs, keep the Mac on power as well.
 
-A guest that will not stop, such as one whose `container stop` fails with "exec … does not exist", is killed and deleted instead. If even that fails, the run carries on: the producer's result stands, the leftover is noted in the run's events, and the guest queue removes the VM before it admits the next guest, counting its memory until then.
+A guest that will not stop, such as one whose `container stop` fails with "exec … does not exist", is killed and deleted instead. If even that fails, the run carries on: the producer's result stands, the leftover is noted in the run's events, and the slot pool removes the VM before it gives the slot to another guest.
 
 ## Isolation and credentials
 

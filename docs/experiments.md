@@ -53,7 +53,7 @@ subagents:
   exclude: []
 
 runtime:
-  concurrency: 2  # at most this many guests on the Mac when one of this run's starts
+  concurrency: 2  # active guests across Crucible processes
   cpus: 2
   memoryMb: 4096
 
@@ -98,7 +98,7 @@ Names must be simple file or directory names, such as `reference.png` or `exampl
 
 ### Linux runtime
 
-Every producer and judge runs in a fresh Linux guest managed by Harbor's Apple Container backend, with [native automatic permission review](../README.md#isolation-and-credentials) enabled. Permission modes are fixed by the adapter, not an experiment setting. `runtime.concurrency`, `runtime.cpus`, and `runtime.memoryMb` are positive integers, defaulting to 2, 2, and 4096. Concurrency and a guest memory budget apply across every Crucible process of the same macOS user, so simultaneous runs queue for guests rather than overcommit the Mac. An experiment accepts 1–10 arms, including the reference; this is separate from how many guests run at once. See [runtime defaults and limits](../README.md#runtime-defaults-and-limits) for the full defaults and memory budgeting. Additional arms wait without starting a guest; delegated subagents run inside their parent's guest.
+Every producer and judge runs in a fresh Linux guest managed by Harbor's Apple Container backend, with [native automatic permission review](../README.md#isolation-and-credentials) enabled. Permission modes are fixed by the adapter, not an experiment setting. `runtime.concurrency`, `runtime.cpus`, and `runtime.memoryMb` are positive integers, defaulting to 2, 2, and 4096. Concurrency is shared by simultaneous Crucible invocations under the same macOS user. An experiment accepts 1–10 arms, including the reference; this is separate from how many guests run at once. See [runtime defaults and limits](../README.md#runtime-defaults-and-limits) for the full defaults and memory budgeting. Active runs must use the same capacity setting. Additional arms wait without starting a guest; delegated subagents run inside their parent's guest.
 
 Install project dependencies inside the guest, for example `producer.setup: npm ci`, and include the project's package manifest and lockfile in `source.include`. Host `nodeModules` links and macOS executables cannot be used in Linux. `sandbox: false` now produces a migration error; `sandbox: true` is accepted for old experiment files, but the guest boundary is always enabled.
 
