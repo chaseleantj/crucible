@@ -26,14 +26,14 @@ test("Harbor drains asynchronous native-event handlers before command completion
     } });
     assert.deepEqual(observed, ["first", "second"]);
     assert.equal(result.stdout, "firstsecond");
-  } finally { await session.close(); }
+  } finally { assert.equal(await session.close(), null); }
 });
 
 test("Harbor process failure rejects pending commands without an unhandled stdin error", async () => {
   const child = spawn(process.execPath, ["-e", "process.stdin.once('data', () => process.exit(7))"], { stdio: "pipe" });
   const session = new HarborSession(child);
   await assert.rejects(session.execute({ command: "ignored" }), /exited \(7\)/);
-  await assert.rejects(session.close(), /exited \(7\)/);
+  assert.match(await session.close() ?? "", /^Guest cleanup did not finish; the next guest admission removes the VM\. Harbor worker exited \(7\)/, "a failed close is reported, not thrown");
 });
 
 test("Harbor abort terminates the worker and rejects the active command", async () => {
@@ -43,7 +43,7 @@ test("Harbor abort terminates the worker and rejects the active command", async 
   const execution = session.execute({ command: "ignored", signal: abort.signal });
   abort.abort();
   await assert.rejects(execution, /Harbor worker exited/);
-  await assert.rejects(session.close(), /Harbor worker exited/);
+  assert.match(await session.close() ?? "", /Harbor worker exited/);
 });
 
 test("guest runtime defaults are explicit and legacy host execution is rejected", async (t) => {

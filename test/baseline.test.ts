@@ -48,10 +48,34 @@ test("setup runs in the project, the shared command first, and a non-zero exit f
   assert.match(log, /\$ echo shared > deps.txt/);
   assert.match(log, /\$ echo built > graph.txt && echo done\ndone/);
   // The first failure stops the rest, and the log names the command that failed.
-  assert.match(await setup(["exit 3", "echo never > never.txt"]) ?? "", /Setup command failed with 3: exit 3/);
+  assert.deepEqual(await setup(["exit 3", "echo never > never.txt"]), { message: "Setup command failed with 3: exit 3", infrastructure: false });
   assert.equal(await readFile(join(logDir, "setup.log"), "utf8"), "$ exit 3\n");
   await assert.rejects(stat(join(producerDir, "source", "never.txt")), /ENOENT/);
   assert.equal(await setup([]), null);
+});
+
+test("a setup that fails on the network counts as the environment's failure, and one the guest cannot run at all does too", async (t) => {
+  const { run } = await prepareFixture(t);
+  const producerId = Object.keys(run.assignment.arms)[0]!;
+  const producerDir = join(run.tempDir, producerId);
+  await copyTree(join(run.runDir, "frozen", "source"), join(producerDir, "source"));
+  const options = {
+    run, id: producerId, directory: producerDir, cwd: join(producerDir, "source"), runtimeDir: join(producerDir, ".runtime"),
+    logDir: join(run.runDir, "producers", producerId), config: { agent: "claude" as const, timeoutMs: 10_000, setup: ["sh fixtures/setup.sh"] },
+  };
+  const answering = (stderr: string) => ({ execute: async () => ({ code: 1, stdout: "", stderr, timedOut: false }) }) as unknown as SetupOptions["session"];
+  const readTimeout = "pip._vendor.urllib3.exceptions.ReadTimeoutError: HTTPSConnectionPool(host='files.pythonhosted.org', port=443): Read timed out.";
+  assert.deepEqual(await runSetup({ ...options, session: answering(readTimeout) }), {
+    message: "Setup command failed with 1 on a network error (timeout): sh fixtures/setup.sh", infrastructure: true,
+  });
+  const cutShort = "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE.";
+  assert.equal((await runSetup({ ...options, session: answering(cutShort) }))?.infrastructure, true);
+  assert.equal((await runSetup({ ...options, session: answering("Could not resolve host: registry.npmjs.org") }))?.infrastructure, true);
+  assert.equal((await runSetup({ ...options, session: answering("TypeError: x is not a function") }))?.infrastructure, false);
+  const vsock = { execute: async () => { throw new Error("Guest provisioning failed: guest did not dial back for stdout (vsock port 268435458) within 30s"); } } as unknown as SetupOptions["session"];
+  const unreachable = await runSetup({ ...options, session: vsock });
+  assert.equal(unreachable?.infrastructure, true);
+  assert.match(unreachable!.message, /^Setup command failed: sh fixtures\/setup.sh: Guest provisioning failed/);
 });
 
 test("an arm's changes are measured from after its setup, and the judge sees the project as it was frozen", async (t) => {

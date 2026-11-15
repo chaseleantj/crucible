@@ -153,6 +153,8 @@ export interface ProducerStatus {
   exitCode?: number;
   timedOut?: boolean;
   error?: string;
+  /** When the runner relaunches this producer after an infrastructure failure; set while it waits. */
+  relaunchAt?: string;
 }
 
 export interface RunView {
@@ -163,6 +165,8 @@ export interface RunView {
   producers: Record<string, ProducerStatus>;
   /** The judge's progress, kept the same way; absent until the first `crucible judge`. */
   judge?: ProducerStatus;
+  /** The `crucible start` or `crucible run` process that last drove the producers. */
+  runner?: { pid: number; processStartedAt?: string };
 }
 
 export interface Assignment {

@@ -1,21 +1,27 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { processExists } from "./agent.js";
 import { RUNNER_ROOT } from "./paths.js";
 import type { StartCheck } from "./types.js";
 
 const RUNTIME = join(RUNNER_ROOT, "runtime");
 const PYTHON = join(homedir(), ".local", "share", "crucible", "harbor", "venv", "bin", "python");
-const CLOSE_TIMEOUT_MS = 60_000;
+/** The worker's own cleanup, a stop and then a forced kill and delete, finishes well inside this. */
+const CLOSE_TIMEOUT_MS = 120_000;
+/** The guest slot pool every Crucible process of this user shares; worker.py's Slot owns it and its layout. */
+const GUEST_SLOTS = join(homedir(), ".local", "state", "crucible", "harbor");
 
 export interface HarborOptions {
   workspace: string;
   cpus: number;
   memoryMb: number;
   maxConcurrent: number;
+  /** Who the guest is for, as the queue shows it: run id and agent id. */
+  label: string;
   signal?: AbortSignal;
   onStarted?: (process: { pid: number }) => void | Promise<void>;
 }
@@ -71,7 +77,7 @@ export class HarborSession {
   private readonly pending = new Map<number, Pending>();
   private readonly exited: Promise<void>;
   private closed = false;
-  private closing?: Promise<void>;
+  private closing?: Promise<string | null>;
   private diagnostic = "";
   private exitFailure?: Error;
 
@@ -163,16 +169,19 @@ export class HarborSession {
     return (await this.request<{ omitted?: string[] }>("collect", { relative: relativePath })).omitted ?? [];
   }
 
-  close(): Promise<void> {
+  /**
+   * Ends the session and removes its guest. A guest that would not go away is a
+   * warning, never a failure: the agent's work is already decided, and the queue
+   * removes a left-over VM before it admits the next guest.
+   */
+  close(): Promise<string | null> {
     if (this.closing) return this.closing;
     this.closing = (async () => {
       if (!this.closed) this.process.stdin.end();
       const timeout = setTimeout(() => this.process.kill("SIGKILL"), CLOSE_TIMEOUT_MS);
-      try {
-        await this.exited;
-        if (this.exitFailure) throw this.exitFailure;
-      }
+      try { await this.exited; }
       finally { clearTimeout(timeout); }
+      return this.exitFailure ? `Guest cleanup did not finish; the next guest admission removes the VM. ${this.exitFailure.message}` : null;
     })();
     return this.closing;
   }
@@ -221,4 +230,34 @@ export async function openHarbor(options: HarborOptions): Promise<HarborSession>
   } finally {
     options.signal?.removeEventListener("abort", cancel);
   }
+}
+
+export interface GuestSlot {
+  name: string;
+  /** Who the guest is for: run id and agent id. Empty for a guest an older Crucible started. */
+  label: string;
+  /** When it took its slot, or began waiting for one; seconds since the epoch. */
+  since: number;
+}
+
+/**
+ * The machine-wide slot pool as `crucible status` shows it: the guests holding
+ * a slot, and those waiting for one, oldest first. Waiting guests are not
+ * served in this order; whichever asks first after a slot frees takes it.
+ */
+export function guestSlots(directory = GUEST_SLOTS): { capacity: number | null; running: GuestSlot[]; waiting: GuestSlot[] } {
+  let names: string[];
+  try { names = readdirSync(directory); }
+  catch { return { capacity: null, running: [], waiting: [] }; }
+  const read = (name: string): GuestSlot | null => {
+    try {
+      const entry = JSON.parse(readFileSync(join(directory, name), "utf8")) as Partial<GuestSlot> & { name: string; pid: number };
+      return processExists(entry.pid) ? { name: entry.name, label: entry.label ?? "", since: entry.since ?? 0 } : null;
+    } catch { return null; }
+  };
+  const live = (pattern: RegExp) => names.filter((name) => pattern.test(name)).map(read)
+    .filter((guest): guest is GuestSlot => guest !== null).sort((a, b) => a.since - b.since);
+  let capacity: number | null = null;
+  try { capacity = JSON.parse(readFileSync(join(directory, "capacity.json"), "utf8")) as number; } catch { /* no guest has started yet */ }
+  return { capacity, running: live(/^slot-\d+\.json$/), waiting: live(/^waiting-.+\.json$/) };
 }

@@ -1,6 +1,6 @@
 import asyncio
 import base64
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -52,9 +52,35 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 remove.assert_awaited_once_with(name)
             replacement.release(True)
 
+    async def test_a_waiting_guest_leaves_a_ticket_until_it_gets_a_slot(self):
+        with tempfile.TemporaryDirectory() as root:
+            first, second = worker.Slot(Path(root)), worker.Slot(Path(root))
+            await first.acquire(1, "crucible-" + "a" * 32, "ab-1/p-a")
+            self.assertEqual(json.loads((Path(root) / "slot-0.json").read_text())["label"], "ab-1/p-a")
+            (Path(root) / "waiting-crucible-dead.json").write_text(json.dumps({"name": "dead", "pid": subprocess.run(["true"]).returncode or 999999}))
+            queued = asyncio.create_task(second.acquire(1, "crucible-" + "b" * 32, "ab-2/p-b"))
+            await asyncio.sleep(0.1)
+            tickets = sorted(path.name for path in Path(root).glob("waiting-*.json"))
+            self.assertEqual(tickets, ["waiting-crucible-" + "b" * 32 + ".json"], "a dead worker's ticket is swept")
+            self.assertEqual(json.loads((Path(root) / tickets[0]).read_text())["label"], "ab-2/p-b")
+            first.release(True)
+            await asyncio.wait_for(queued, 3)
+            self.assertEqual(list(Path(root).glob("waiting-*.json")), [])
+            second.release(True)
+
     async def test_refuses_unowned_cleanup_names(self):
         with self.assertRaisesRegex(ValueError, "Invalid owned"):
             await worker.remove_owned("user-database")
+
+    async def test_a_guest_that_will_not_stop_is_killed_and_the_worker_reports_it(self):
+        session = worker.Worker()
+        session.environment = SimpleNamespace(stop=AsyncMock(side_effect=RuntimeError("exec e3199f03 does not exist in container")))
+        session.slot = Mock()
+        with patch.object(worker, "remove_owned", new_callable=AsyncMock) as remove, redirect_stderr(io.StringIO()) as stderr:
+            await session.close()
+        remove.assert_awaited_once_with(session.name)
+        session.slot.release.assert_called_once_with(True)
+        self.assertIn("did not stop cleanly", stderr.getvalue())
 
 
 class BoundaryTests(unittest.TestCase):

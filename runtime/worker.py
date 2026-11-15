@@ -14,6 +14,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import time
 import uuid
 
 RUNTIME = Path(__file__).resolve().parent
@@ -31,11 +32,16 @@ def emit(message):
 
 
 async def container_command(*args):
+    """Runs one Apple container command; a hung command counts as failed rather than raising."""
     process = await asyncio.create_subprocess_exec(
         "container", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
         out, err = await asyncio.wait_for(process.communicate(), CLEANUP_SECONDS)
+    except TimeoutError:
+        process.kill()
+        await process.communicate()
+        return 124, "", f"container {args[0]} timed out after {CLEANUP_SECONDS}s"
     except BaseException:
         process.kill()
         await process.communicate()
@@ -44,10 +50,11 @@ async def container_command(*args):
 
 
 async def remove_owned(name):
+    """Kills and deletes a VM this pool owns; a guest that will not stop is killed, not waited on."""
     if not OWNED_NAME.fullmatch(name):
         raise ValueError("Invalid owned VM name in slot record")
-    await container_command("stop", name)
-    code, _, _ = await container_command("rm", name)
+    await container_command("kill", name)
+    code, _, _ = await container_command("rm", "--force", name)
     if code:
         code, listing, _ = await container_command("list", "--all", "--format", "json")
         if code:
@@ -84,10 +91,26 @@ class Slot:
         self.handle = None
         self.record = None
 
-    async def acquire(self, capacity, name):
+    async def acquire(self, capacity, name, label=""):
         if not isinstance(capacity, int) or capacity < 1:
             raise ValueError("Concurrency must be a positive integer")
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # While it waits, a guest leaves a ticket so `crucible status` can say so.
+        for stale in self.state.glob("waiting-*.json"):
+            try:
+                os.kill(json.loads(stale.read_text())["pid"], 0)
+            except ProcessLookupError:
+                stale.unlink(missing_ok=True)
+            except (OSError, ValueError, KeyError):
+                pass
+        ticket = self.state / f"waiting-{name}.json"
+        write_json(ticket, {"name": name, "pid": os.getpid(), "label": label, "since": time.time()})
+        try:
+            await self.wait_for_slot(capacity, name, label)
+        finally:
+            ticket.unlink(missing_ok=True)
+
+    async def wait_for_slot(self, capacity, name, label):
         while True:
             guard = try_lock(self.state / "pool.lock")
             if guard is None:
@@ -120,7 +143,7 @@ class Slot:
                     record = self.state / f"slot-{index}.json"
                     if record.exists():
                         await remove_owned(json.loads(record.read_text())["name"])
-                    write_json(record, {"name": name, "pid": os.getpid()})
+                    write_json(record, {"name": name, "pid": os.getpid(), "label": label, "since": time.time()})
                     self.handle, self.record = handle, record
                     return
             finally:
@@ -309,7 +332,7 @@ class Worker:
         AppleContainerEnvironment.preflight()
         self.workspace = Path(request["workspace"]).resolve(strict=True)
         validate_upload(self.workspace)
-        await self.slot.acquire(request["maxConcurrent"], self.name)
+        await self.slot.acquire(request["maxConcurrent"], self.name, request.get("label", ""))
         return await asyncio.wait_for(self.boot(request), 600)
 
     async def boot(self, request):
@@ -497,8 +520,12 @@ class Worker:
         clean = self.environment is None
         try:
             if self.environment:
-                await asyncio.wait_for(self.environment.stop(delete=True), CLEANUP_SECONDS)
-                await asyncio.wait_for(remove_owned(self.name), CLEANUP_SECONDS)
+                try:
+                    await asyncio.wait_for(self.environment.stop(delete=True), CLEANUP_SECONDS)
+                except Exception as error:
+                    # "exec ... does not exist" and the like: the guest is killed below instead.
+                    print(f"Guest {self.name} did not stop cleanly, so it is killed: {error}", file=sys.stderr)
+                await remove_owned(self.name)
                 clean = True
         finally:
             self.slot.release(clean)

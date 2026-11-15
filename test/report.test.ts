@@ -10,7 +10,7 @@ import { cleanRun, reportRun } from "../src/report.js";
 import { loadRun, loadRunLocation } from "../src/run.js";
 import { resultCell } from "../src/series.js";
 import { type SkillCatalogEntry } from "../src/skills.js";
-import { setRunState } from "../src/state.js";
+import { appendRunEvent, setRunState } from "../src/state.js";
 import type { JudgedResult, PathsConfig, Verdict } from "../src/types.js";
 import { judgeLetters, parseVerdict, revealVerdict } from "../src/verdict.js";
 import { tempDirectory } from "./support/files.js";
@@ -191,4 +191,15 @@ test("one arm is scored against the rubric alone: no margin, no control guess", 
   assert.match(markdown, /One arm ran alone/);
   assert.match(await readFile(join(run.runDir, "report.html"), "utf8"), /One arm ran alone/);
   assert.equal(resultCell(result), "with-tone-skill 7.00 60%");
+
+  // Reporting again rewrites the same report: nothing doubles, and an automatic relaunch is named once.
+  await appendRunEvent(run.runDir, { time: "2026-11-15T03:23:59.874Z", producer: producerId, kind: "producer.relaunched", summary: "Setup command failed with 1 on a network error (timeout): sh fixtures/setup.sh\nmore detail" });
+  await reportRun(run);
+  const first = await readFile(join(run.runDir, "report.md"), "utf8");
+  await reportRun(run);
+  const undated = (text: string) => text.replace(/^Date: .*$/m, "");
+  assert.equal(undated(await readFile(join(run.runDir, "report.md"), "utf8")), undated(first));
+  assert.equal(first.match(/^## Judge verdict$/gm)?.length, 1);
+  assert.equal(first.match(/It meets the bar\./g)?.length, 1);
+  assert.equal(first.match(/^- Relaunched automatically: with-tone-skill \(p-[0-9a-f]+\) after an infrastructure failure: Setup command failed with 1 on a network error \(timeout\): sh fixtures\/setup\.sh$/gm)?.length, 1);
 });

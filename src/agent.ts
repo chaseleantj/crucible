@@ -3,7 +3,7 @@ import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { promisify } from "node:util";
 import { adapterFor, armEnvironment, guestConfiguration, prepareRuntimeDirectories, scrubbedEnvironment } from "./adapters.js";
-import { UserError } from "./errors.js";
+import { UserError, isInfrastructureFailure } from "./errors.js";
 import { writeJson } from "./json.js";
 import { memoryFailure, type GuestMemory, type HarborSession } from "./harbor.js";
 import type { NormalizedEvent, ProducerConfig, ResolvedRun } from "./types.js";
@@ -45,12 +45,18 @@ export interface AgentExecutionResult {
 export type SetupOptions = Omit<AgentExecutionOptions, "prompt" | "onEvent" | "onStarted">;
 
 /** Setup and the agent share one guest. Setup time is excluded from agent cost. */
-export async function runSetup(options: SetupOptions): Promise<string | null> {
+/** Why setup stopped, and whether the environment rather than the setup command is to blame. */
+export interface SetupFailure {
+  message: string;
+  infrastructure: boolean;
+}
+
+export async function runSetup(options: SetupOptions): Promise<SetupFailure | null> {
   const commands = options.config.setup ?? [];
   if (commands.length === 0) return null;
   await mkdir(options.logDir, { recursive: true, mode: 0o700 });
   const sections: string[] = [];
-  let failure: string | null = null;
+  let failure: SetupFailure | null = null;
   for (const setup of commands) {
     try {
       const result = await options.session.execute({
@@ -61,16 +67,41 @@ export async function runSetup(options: SetupOptions): Promise<string | null> {
       });
       sections.push(`$ ${setup}\n${result.stdout}${result.stderr}`);
       if (result.memory) await writeJson(join(options.logDir, `setup-memory-${sections.length}.json`), result.memory);
-      failure = memoryFailure(result.memory);
-      if (!failure && (result.code !== 0 || result.timedOut)) failure = `Setup command ${result.timedOut ? "timed out" : `failed with ${result.code}`}: ${setup}`;
+      const oom = memoryFailure(result.memory);
+      if (oom) failure = { message: oom, infrastructure: false };
+      else if (result.code !== 0 || result.timedOut) {
+        const network = networkFailure(`${result.stdout}\n${result.stderr}`);
+        failure = {
+          message: `Setup command ${result.timedOut ? "timed out" : `failed with ${result.code}`}${network ? ` on a network error (${network})` : ""}: ${setup}`,
+          infrastructure: network !== null,
+        };
+      }
     } catch (error) {
-      failure = `Setup command failed: ${setup}: ${error instanceof Error ? error.message : error}`;
-      sections.push(`$ ${setup}\n${failure}`);
+      // The guest could not run the command at all.
+      failure = { message: `Setup command failed: ${setup}: ${error instanceof Error ? error.message : error}`, infrastructure: isInfrastructureFailure(error) };
+      sections.push(`$ ${setup}\n${failure.message}`);
     }
     if (failure) break;
   }
   await writeFile(join(options.logDir, "setup.log"), sections.join("\n"), { mode: 0o600 });
   return failure;
+}
+
+/**
+ * The network error in a failed command's output, if any: DNS, a refused,
+ * reset or timed-out connection, a gateway 5xx, or a download cut short so its
+ * hash no longer matches. These fail a setup that would pass on another try.
+ */
+const NETWORK_FAILURES: Array<[RegExp, string]> = [
+  [/Temporary failure in name resolution|Could not resolve host|Name or service not known|nodename nor servname|EAI_AGAIN|ENOTFOUND|getaddrinfo/i, "DNS"],
+  [/Read timed out|ReadTimeoutError|ConnectTimeoutError|Connection timed out|ETIMEDOUT|timed out while|TLS handshake timeout/i, "timeout"],
+  [/Connection (?:reset|refused|aborted)|ECONNRESET|ECONNREFUSED|socket hang up|IncompleteRead|ProtocolError|RemoteDisconnected|Network is unreachable|No route to host|ENETUNREACH|EHOSTUNREACH|NewConnectionError|Max retries exceeded/i, "connection"],
+  [/\b5\d\d (?:Bad Gateway|Service Unavailable|Gateway Time-?out|Internal Server Error)\b/i, "server error"],
+  [/DO NOT MATCH THE HASHES|integrity checksum failed|EINTEGRITY/i, "truncated download"],
+];
+
+export function networkFailure(output: string): string | null {
+  return NETWORK_FAILURES.find(([pattern]) => pattern.test(output))?.[1] ?? null;
 }
 
 export function guestPath(directory: string, path: string): string {

@@ -9,7 +9,7 @@
 | Producer timeout | 120 minutes | Per producer |
 | Judge timeout | 30 minutes | Per judge |
 
-A ten-arm experiment still runs at most two arms at once with these defaults. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. Guests are deleted after output collection. Queue, boot, and setup time are excluded from reported agent time.
+A ten-arm experiment still runs at most two arms at once with these defaults. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. Guests are deleted after output collection. While a run is at work, `crucible status` lists the guests holding a slot and those waiting for one; a producer still waiting reads `waiting for a guest slot`. Queue, boot, and setup time are excluded from reported agent time.
 
 Set resources in the **experiment YAML**, independently of the number of arms:
 
@@ -34,9 +34,23 @@ If the workload exceeds its limit, Linux kills the workload group while the supe
 
 Collection first copies the workspace inside the guest, leaving out anything the host cannot unpack safely: Python virtualenvs (any folder holding a `pyvenv.cfg`), links that are absolute or point outside the project, and special files such as pipes and sockets. The agent's own workspace is not changed. Each producer's `collection.json` lists what was left out, and the report repeats it as a warning. A virtualenv is never a deliverable, so leaving it out loses no work.
 
-Failed execution triggers partial-output collection before VM cleanup. A `recovery-*` directory beside the agent logs retains the output and `failure.json` across later relaunches. If collection fails, the diagnosis remains with `collected: false`. These snapshots are unfinished work and are not scored. Host runtime configuration and frozen judge inputs are excluded from judge recovery snapshots.
+Failed execution triggers partial-output collection before VM cleanup. A `recovery-*` directory beside the agent logs retains the output and `failure.json`. When the producer is relaunched, by hand or automatically, it moves with the rest of that attempt's logs to `attempts/<producer>-<n>/` in the run. If collection fails, the diagnosis remains with `collected: false`. These snapshots are unfinished work and are not scored. Host runtime configuration and frozen judge inputs are excluded from judge recovery snapshots.
 
-Log-read transport timeouts have bounded retries; they are separate from the producer's time budget and from confirmed OOM. If a VM is still present, `container logs --boot <name>` exposes its kernel log. Automatic model reruns and memory increases are not enabled: adjust the experiment's resources and prepare a new run so its recorded configuration describes the comparison accurately.
+Log-read transport timeouts have bounded retries; they are separate from the producer's time budget and from confirmed OOM. If a VM is still present, `container logs --boot <name>` exposes its kernel log. Memory increases are never automatic: adjust the experiment's resources and prepare a new run so its recorded configuration describes the comparison accurately.
+
+### Infrastructure failures
+
+A producer the environment failed, rather than its own work, is relaunched once, automatically. The runner waits at least 60 seconds, then until the Mac can reach the network again, for up to 15 minutes more; `crucible status` shows the producer as relaunching. The relaunch is the same one `crucible start` does: a fresh workspace from the frozen copies and a fresh guest. Stopping the run during the wait cancels the relaunch. These count as the environment's failures:
+
+- the guest would not boot, could not run a command, or its worker died
+- a setup command failed on a network error: DNS, a refused, reset or timed-out connection, a server's 5xx, or a download cut short so its hash no longer matches
+- the agent stopped on a 5xx or an overload from the model API or the inference gateway, or on a request to it that broke in transit (a connection error, or a response cut short)
+
+A producer that ran out of memory, timed out, or failed on its own work is not relaunched, nor is a setup command that failed for any other reason. A failed second attempt fails the producer as before. The first attempt's logs move to `attempts/<producer>-1/` in the run, so the report's time and tokens count only the attempt that finished, and the report's integrity section names every relaunch and its cause.
+
+The runner keeps the Mac from idle sleep for as long as it runs, through the queue, every producer, the wait before a relaunch, and the judge. A Mac that sleeps, as one on battery will once nothing holds it awake, runs its guests only in seconds-long dark wakes: they lose DNS, miss their deadlines to start commands, and fail to stop. For long runs, keep the Mac on power as well.
+
+A guest that will not stop, such as one whose `container stop` fails with "exec … does not exist", is killed and deleted instead. If even that fails, the run carries on: the producer's result stands, the leftover is noted in the run's events, and the slot pool removes the VM before it gives the slot to another guest.
 
 ## Isolation and credentials
 

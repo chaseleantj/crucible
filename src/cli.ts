@@ -93,7 +93,10 @@ async function main(args: string[]): Promise<void> {
     const run = isRunId(target) ? await loadRun(target) : await prepareRun(await loadConfig(target));
     if (!isRunId(target)) stdout.write(`Prepared ${run.runId}\n`);
     if (detach) return launchDetached(run, ["run", run.runId, ...(archive ? [] : ["--no-archive"])]);
-    await startRun(run);
+    if (await startRun(run) === "stopped") {
+      stdout.write(`Stopped ${run.runId}. Continue it with: crucible run ${run.runId}\n`);
+      return;
+    }
     stdout.write(`Producers complete for ${run.runId}\n`);
     // With no judge nothing ranks the outputs, so the runner pictures them
     // itself and the report says what they cost.
@@ -128,7 +131,10 @@ async function main(args: string[]): Promise<void> {
   }
   if (command === "start") {
     rejectOptions(options);
-    await startRun(run);
+    if (await startRun(run) === "stopped") {
+      stdout.write(`Stopped ${run.runId}. Relaunch its arms with: crucible start ${run.runId}\n`);
+      return;
+    }
     stdout.write(`Producers complete for ${run.runId}\n`);
   } else if (command === "status") {
     rejectOptions(options.filter((option) => option !== "--watch" && option !== "--json"));

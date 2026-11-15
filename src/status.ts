@@ -1,48 +1,87 @@
 import { watch } from "node:fs";
 import { join } from "node:path";
 import { armChanges } from "./baseline.js";
+import { processMatches } from "./agent.js";
+import { guestSlots } from "./harbor.js";
 import { agentHealth, elapsedMs, runActive } from "./health.js";
 import { readRunState } from "./state.js";
-import type { ProducerStatus, ResolvedRun } from "./types.js";
+import type { ProducerStatus, ResolvedRun, RunView } from "./types.js";
 
-export async function renderStatus(run: ResolvedRun): Promise<string> {
+export async function renderStatus(run: ResolvedRun, slots: Slots = guestSlots()): Promise<string> {
   const view = await readRunState(run.runDir);
   const budget = run.config.producer.timeoutMs;
+  const place = slotOf(run, slots);
   const rows = await Promise.all(Object.entries(view.producers).map(async ([id, producer]) => {
     const changed = await changedFiles(run, id);
     const budgetCell = producer.startedAt ? `${duration(elapsedMs(producer))} / ${duration(budget)}` : "—";
-    return [id, liveStatus(producer, budget), budgetCell, since(producer.lastActivityAt), String(producer.toolCalls), String(changed)];
+    return [id, liveStatus(producer, budget, place(id)), budgetCell, since(producer.lastActivityAt), String(producer.toolCalls), String(changed)];
   }));
   // A run with no judge never grows a judge row; one that has a judge grows it
   // with the first `crucible judge`.
   if (view.judge && run.config.judge) {
     const judgeBudget = run.config.judge.timeoutMs;
     const budgetCell = view.judge.startedAt ? `${duration(elapsedMs(view.judge))} / ${duration(judgeBudget)}` : "—";
-    rows.push(["judge", liveStatus(view.judge, judgeBudget), budgetCell, since(view.judge.lastActivityAt), String(view.judge.toolCalls), "—"]);
+    rows.push(["judge", liveStatus(view.judge, judgeBudget, place(JUDGE)), budgetCell, since(view.judge.lastActivityAt), String(view.judge.toolCalls), "—"]);
   }
   const errors = [...Object.entries(view.producers), ...(view.judge ? [["judge", view.judge] as const] : [])]
     .filter(([, agent]) => agent.error)
     .map(([id, agent]) => `${id}: ${agent.error}`);
-  const interrupted = view.state === "running" && !runActive(view)
-    ? [`No agent is at work: the runner was interrupted. Mark the run stopped with crucible stop ${run.runId}, then start it again.`]
-    : [];
+  const dead = await runnerDead(view);
+  const interrupted = dead
+    ? [`Dead: the runner (pid ${view.runner!.pid}) exited while the run was marked running, so nothing is driving it. Mark the run stopped with crucible stop ${run.runId}, then start it again.`]
+    : view.state === "running" && !view.runner && !runActive(view)
+      ? [`No agent is at work: the runner was interrupted. Mark the run stopped with crucible stop ${run.runId}, then start it again.`]
+      : [];
+  const showSlots = runActive(view) && slots.running.length + slots.waiting.length > 0;
   return [
-    `${run.runId}  ${view.state}`,
+    `${run.runId}  ${dead ? "dead" : view.state}`,
     table(["agent", "state", "elapsed / budget", "last activity", "tools", "changed"], rows),
     ...(errors.length > 0 ? [errors.join("\n")] : []),
     ...interrupted,
+    ...(showSlots ? [renderSlots(slots)] : []),
   ].join("\n\n");
 }
 
-export async function statusJson(run: ResolvedRun): Promise<string> {
+export async function statusJson(run: ResolvedRun, slots: Slots = guestSlots()): Promise<string> {
   const view = await readRunState(run.runDir);
   const budget = run.config.producer.timeoutMs;
+  const place = slotOf(run, slots);
   const producers = Object.fromEntries(await Promise.all(Object.entries(view.producers).map(async ([id, producer]) => [id, {
-    ...progress(producer, budget),
+    ...progress(producer, budget, place(id)),
     changedFiles: await changedFiles(run, id),
   }])));
-  const judge = view.judge && run.config.judge ? progress(view.judge, run.config.judge.timeoutMs) : undefined;
-  return JSON.stringify({ runId: run.runId, state: view.state, producers, ...(judge ? { judge } : {}) }, null, 2);
+  const judge = view.judge && run.config.judge ? progress(view.judge, run.config.judge.timeoutMs, place(JUDGE)) : undefined;
+  const dead = await runnerDead(view);
+  return JSON.stringify({ runId: run.runId, state: view.state, ...(dead ? { runnerDead: true } : {}), producers, ...(judge ? { judge } : {}), guestSlots: slots }, null, 2);
+}
+
+type Slots = ReturnType<typeof guestSlots>;
+
+/** A run marked running whose recorded runner process is gone: nothing will finish it. */
+async function runnerDead(view: RunView): Promise<boolean> {
+  return view.state === "running" && !!view.runner && !await processMatches(view.runner.pid, view.runner.processStartedAt);
+}
+
+/** The judge takes its slot under a fresh j-<hex> id that the run record does not keep, so its guest is matched by prefix. */
+const JUDGE = "j-";
+
+/** Whether an agent of this run is waiting for a guest slot, holds one, or neither. */
+function slotOf(run: ResolvedRun, slots: Slots): (agentId: string) => "waiting" | "up" | null {
+  return (agentId) => {
+    const matches = (label: string) => agentId === JUDGE ? label.startsWith(`${run.runId}/j-`) : label === `${run.runId}/${agentId}`;
+    if (slots.waiting.some((guest) => matches(guest.label))) return "waiting";
+    return slots.running.some((guest) => matches(guest.label)) ? "up" : null;
+  };
+}
+
+function renderSlots(slots: Slots): string {
+  const age = (seconds: number) => seconds ? since(new Date(seconds * 1000).toISOString()) : "—";
+  const rows = [
+    ...slots.running.map((guest) => [guest.label || "an older Crucible", "running", age(guest.since)]),
+    ...slots.waiting.map((guest) => [guest.label, "waiting for a slot", age(guest.since)]),
+  ];
+  const capacity = slots.capacity === null ? "" : ` of ${slots.capacity}`;
+  return [`Guest slots on this Mac: ${slots.running.length}${capacity} in use, ${slots.waiting.length} waiting`, table(["guest", "state", "since"], rows)].join("\n");
 }
 
 export async function watchStatus(run: ResolvedRun): Promise<void> {
@@ -69,9 +108,9 @@ export async function watchStatus(run: ResolvedRun): Promise<void> {
   });
 }
 
-function progress(agent: ProducerStatus, timeoutMs: number) {
+function progress(agent: ProducerStatus, timeoutMs: number, slot: "waiting" | "up" | null) {
   return {
-    state: liveStatus(agent, timeoutMs),
+    state: liveStatus(agent, timeoutMs, slot),
     elapsedSeconds: agent.startedAt ? Math.floor(elapsedMs(agent) / 1000) : null,
     timeoutSeconds: Math.floor(timeoutMs / 1000),
     silentSeconds: agent.lastActivityAt ? Math.floor((Date.now() - Date.parse(agent.lastActivityAt)) / 1000) : null,
@@ -80,11 +119,15 @@ function progress(agent: ProducerStatus, timeoutMs: number) {
   };
 }
 
-function liveStatus(producer: ProducerStatus, timeoutMs: number): string {
+function liveStatus(producer: ProducerStatus, timeoutMs: number, slot: "waiting" | "up" | null): string {
   if (producer.state === "complete" && producer.timedOut) return "complete (timed out)";
+  if (producer.state === "ready" && producer.relaunchAt) {
+    const wait = Date.parse(producer.relaunchAt) - Date.now();
+    return wait > 0 ? `relaunching in ${duration(wait)}` : "relaunching once the network is up";
+  }
   if (producer.state !== "running") return producer.state;
   const health = agentHealth(producer, timeoutMs);
-  if (health === "preparing") return "waiting / preparing";
+  if (health === "preparing") return slot === "waiting" ? "waiting for a guest slot" : slot === "up" ? "preparing guest" : "waiting / preparing";
   return health === "working" ? "running" : health === "process missing" ? "stalled (process missing)" : health;
 }
 

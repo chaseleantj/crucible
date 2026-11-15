@@ -13,7 +13,7 @@ import { reportEvidence } from "./report-assets.js";
 import { producerOf } from "./run.js";
 import { readReuseRecord } from "./reuse.js";
 import { readShotIndex } from "./shots.js";
-import { readRunState, setRunState } from "./state.js";
+import { readRunEvents, readRunState, setRunState } from "./state.js";
 import type { AgentIdentity, FileManifest, JudgeOutput, LeakFinding, ProducedResult, ResolvedRun, RunLocation, RunResult, ShotIndex, StartCheck, Verdict } from "./types.js";
 import { revealVerdict, topScorer, type RevealedVerdict } from "./verdict.js";
 
@@ -131,8 +131,14 @@ export async function reportRun(run: ResolvedRun): Promise<string> {
     `Runtime: Node ${process.version}`,
     ...(checks?.checks ?? []).filter((check) => check.name.endsWith(" CLI")).map((check) => `${check.name}: ${check.detail ?? "available"}`),
   ];
+  // The runner relaunches a producer once after an infrastructure failure; the
+  // reader should know which arms needed it and why.
+  const relaunches = (await readRunEvents(run.runDir))
+    .filter((event) => event.kind === "producer.relaunched" && event.producer)
+    .map((event) => `Relaunched automatically: ${run.assignment.arms[event.producer!] ?? event.producer} (${event.producer}) after an infrastructure failure: ${(event.summary ?? "").split("\n")[0]!.slice(0, 300)}`);
   const integrity = [
     ...(warnings.length > 0 ? warnings.map((warning) => `Warning: ${warning}`) : ["No audit warnings."]),
+    ...relaunches,
     ...candidateHashes,
     `Source hash: ${manifestFingerprint(sourceManifest)}`,
     ...(judgment

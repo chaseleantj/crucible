@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { AgentExecutionOptions } from "./agent.js";
+import { processStartTime, type AgentExecutionOptions } from "./agent.js";
 import { readJson, writeJson } from "./json.js";
 import type { NormalizedEvent, ProducerStatus, RunState, RunView } from "./types.js";
 
@@ -37,6 +37,21 @@ export async function setRunState(runDir: string, state: RunState, expected?: Ru
     view.updatedAt = new Date().toISOString();
     await writeJson(join(runDir, VIEW_FILE), view);
     await appendRunEvent(runDir, { time: view.updatedAt, kind: `run.${state}` });
+    return view;
+  });
+}
+
+/**
+ * Names the process driving the run's producers, so `crucible status` can tell
+ * a run that is still producing from one whose runner died.
+ */
+export async function recordRunner(runDir: string, pid = process.pid): Promise<RunView> {
+  const processStartedAt = await processStartTime(pid);
+  return withRunLock(runDir, async () => {
+    const view = await readRunState(runDir);
+    view.runner = { pid, ...(processStartedAt ? { processStartedAt } : {}) };
+    view.updatedAt = new Date().toISOString();
+    await writeJson(join(runDir, VIEW_FILE), view);
     return view;
   });
 }
