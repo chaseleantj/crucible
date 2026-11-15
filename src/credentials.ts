@@ -13,7 +13,7 @@ import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { duplexPair } from "node:stream";
+import { duplexPair, pipeline } from "node:stream";
 import { promisify } from "node:util";
 
 export interface BrokerOptions {
@@ -158,12 +158,19 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       void note(`${request.method} ${path.split("?")[0]} ${reply.statusCode}`);
       const replyHeaders = Object.fromEntries(Object.entries(reply.headers).filter(([name]) => !HOP_BY_HOP.has(name)));
       response.writeHead(reply.statusCode ?? 502, replyHeaders);
-      reply.pipe(response);
+      // A reply that breaks off upstream breaks off here too, closed or not.
+      pipeline(reply, response, (error) => {
+        if (error) void note(`upstream reply broke off on ${request.method} ${path.split("?")[0]}: ${error.message}`);
+      });
     });
     forward.on("error", (error) => {
       void note(`upstream error on ${request.method} ${path.split("?")[0]}: ${error.message}`);
-      if (!response.headersSent) response.writeHead(502, { "content-type": "text/plain" });
-      response.end();
+      // Before the reply starts, the agent gets a 502. After, its connection
+      // breaks as the provider's did: ending the response cleanly would hand it
+      // a truncated body that looks complete, which a compressed stream turns
+      // into a ZlibError the agent does not retry.
+      if (response.headersSent) response.destroy(error);
+      else response.writeHead(502, { "content-type": "text/plain" }).end();
     });
     // An agent that hangs up mid-stream takes its upstream request with it.
     response.on("close", () => { if (!response.writableFinished) forward.destroy(); });

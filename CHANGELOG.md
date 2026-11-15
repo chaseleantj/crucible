@@ -14,6 +14,7 @@ The first public release.
 - The runner, not each guest's worker, keeps the Mac awake, so a pause between producers no longer lets it sleep and strand the rest of the run in dark wakes.
 - A guest that will not stop is killed instead, and a guest that cannot be cleaned up no longer ends the runner. `crucible status` calls a running run whose runner process has died `dead`.
 - A screenshot index entry without `artifact` is a label, not a path: archiving no longer fails on a label such as "Viewer – first photo (46.jpg)".
+- When the provider's connection breaks mid-reply, the credential broker breaks the agent's connection too, instead of ending the reply cleanly. A cut-short compressed reply used to stop Claude Code with "ZlibError fetching"; it now sees a lost connection and retries.
 - Runtime setup pins Harbor and builds the guest image. `sandbox: false` and host `nodeModules` sharing now give explicit migration errors.
 
 - `crucible run` prepares, produces, judges, reports, and archives an experiment in one command. Each step also has its own command.
