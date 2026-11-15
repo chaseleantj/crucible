@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { completionOutcome, startRun, stopRun } from "../src/runner.js";
-import { readRunState, setRunState, updateJudge, updateProducer } from "../src/state.js";
+import { InfrastructureError, UserError, isInfrastructureFailure } from "../src/errors.js";
+import { completionOutcome, gatewayFailure, relaunchOnce, startRun, stopRun, type ProducerFailure } from "../src/runner.js";
+import { readRunState, recordRunner, setRunState, updateJudge, updateProducer } from "../src/state.js";
+import { renderStatus, statusJson } from "../src/status.js";
 import { prepareFixture } from "./support/run.js";
 
 test("start refuses a run that is already marked running", async (t) => {
@@ -56,4 +58,81 @@ test("kernel-confirmed OOM never counts as a completed or timed-out producer", (
     assert.equal(outcome.timedOut, undefined);
     assert.match(outcome.error!, /out of memory.*limit 512 MiB, peak 513 MiB/);
   }
+});
+
+test("an infrastructure failure is relaunched once; a producer's own failure is not", async () => {
+  const attempts = (outcomes: Array<ProducerFailure | null>) => {
+    const queue = [...outcomes];
+    let launches = 0;
+    return { launch: async () => { launches += 1; return queue.shift() ?? null; }, count: () => launches };
+  };
+  const gateway = { message: "Producer exited with 1: API Error: 502 status code (no body)", infrastructure: true };
+
+  const recovered = attempts([gateway, null]);
+  const seen: ProducerFailure[] = [];
+  assert.equal(await relaunchOnce(recovered.launch, async (failure) => { seen.push(failure); return true; }), null);
+  assert.deepEqual([recovered.count(), seen], [2, [gateway]]);
+
+  const twice = attempts([gateway, gateway]);
+  const last = await relaunchOnce(twice.launch, async () => true);
+  assert.equal(twice.count(), 2, "only once");
+  assert.equal(last?.message, `${gateway.message} (after one automatic relaunch)`);
+
+  const ownWork = attempts([{ message: "Producer exited with 1: tests fail", infrastructure: false }]);
+  assert.equal((await relaunchOnce(ownWork.launch, async () => true))?.message, "Producer exited with 1: tests fail");
+  assert.equal(ownWork.count(), 1);
+
+  const stopped = attempts([gateway]);
+  assert.equal(await relaunchOnce(stopped.launch, async () => false), gateway, "a run stopped during the wait is not relaunched");
+  assert.equal(stopped.count(), 1);
+});
+
+test("failures are classified by where they came from", () => {
+  assert.equal(gatewayFailure("API Error: 502 status code (no body). This is a server-side issue"), true);
+  assert.equal(gatewayFailure("stream error: unexpected status 503 Service Unavailable"), true);
+  assert.equal(gatewayFailure('API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}'), true);
+  assert.equal(gatewayFailure('API Error: ZlibError fetching "http://127.0.0.1:57589/v1/messages?beta=true". For more information, pass `verbose: true`'), true);
+  assert.equal(gatewayFailure("API Error: Connection error."), true);
+  assert.equal(gatewayFailure("API Error: 400 invalid_request_error"), false);
+  assert.equal(gatewayFailure("API Error: 401 authentication_error"), false);
+  assert.equal(gatewayFailure("Wrote 502 lines to the report"), false);
+  assert.equal(gatewayFailure(undefined), false);
+  assert.equal(isInfrastructureFailure(new Error("Harbor worker exited (signal)")), true);
+  assert.equal(isInfrastructureFailure(new InfrastructureError("Setup command failed with 1 on a network error (DNS): npm ci")), true);
+  assert.equal(isInfrastructureFailure(new UserError("Guest ran out of memory")), false);
+});
+
+test("status calls a running run whose runner died dead, and shows where its guests are in the Mac-wide queue", async (t) => {
+  const { run } = await prepareFixture(t);
+  const [first, second] = Object.keys(run.assignment.arms) as [string, string];
+  await setRunState(run.runDir, "running");
+  await recordRunner(run.runDir);
+  // A worker that registered but is not yet up: its own process is alive.
+  await updateProducer(run.runDir, first, { state: "running", pid: process.pid });
+  await updateProducer(run.runDir, second, { state: "running", pid: process.pid });
+  const now = Date.now() / 1000;
+  const queue = {
+    budgetMb: 16384,
+    running: [{ name: "crucible-a", label: "ab-other/p-1", memoryMb: 6144, since: now - 60, leftOver: false }, { name: "crucible-b", label: `${run.runId}/${first}`, memoryMb: 6144, since: now - 30, leftOver: false }],
+    waiting: [{ name: "crucible-c", label: `${run.runId}/${second}`, memoryMb: 6144, since: now - 10, leftOver: false }],
+  };
+  const live = await renderStatus(run, queue);
+  assert.match(live, new RegExp(`^${run.runId}  running`));
+  assert.match(live, new RegExp(`${first}\\s+preparing guest`));
+  assert.match(live, new RegExp(`${second}\\s+queued \\(1st in line\\)`));
+  assert.match(live, /Guests on this Mac: 12 GiB of 16 GiB in use/);
+  assert.match(live, /waiting \(1st in line\)/);
+
+  // Waiting out the pause before an automatic relaunch is still work in progress, not an interrupted run.
+  await updateProducer(run.runDir, second, { state: "ready", relaunchAt: new Date(Date.now() + 45_000).toISOString() });
+  const relaunching = await renderStatus(run, { ...queue, waiting: [] });
+  assert.match(relaunching, new RegExp(`${second}\\s+relaunching in 4\\ds`));
+  assert.doesNotMatch(relaunching, /interrupted|dead/);
+
+  const dead = spawnSync("/usr/bin/true").pid;
+  await recordRunner(run.runDir, dead);
+  const status = await renderStatus(run, queue);
+  assert.match(status, new RegExp(`^${run.runId}  dead`));
+  assert.match(status, new RegExp(`the runner \\(pid ${dead}\\) exited while the run was marked running`));
+  assert.equal(JSON.parse(await statusJson(run, queue)).runnerDead, true);
 });

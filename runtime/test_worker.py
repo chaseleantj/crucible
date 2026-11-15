@@ -1,6 +1,6 @@
 import asyncio
 import base64
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -14,47 +14,112 @@ from unittest.mock import AsyncMock, Mock, patch
 import worker
 
 
-class PoolTests(unittest.IsolatedAsyncioTestCase):
-    async def test_capacity_applies_across_sessions_and_queue_cancellation(self):
+def guest(letter):
+    return "crucible-" + letter * 32
+
+
+class QueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_memory_budget_applies_across_sessions_and_queue_cancellation(self):
         with tempfile.TemporaryDirectory() as root:
-            slots = [worker.Slot(Path(root)) for _ in range(3)]
-            await slots[0].acquire(2, "crucible-" + "a" * 32)
-            await slots[1].acquire(2, "crucible-" + "b" * 32)
-            queued = asyncio.create_task(slots[2].acquire(2, "crucible-" + "c" * 32))
-            await asyncio.sleep(0.05)
-            self.assertFalse(queued.done())
+            guests = [worker.Admission(root) for _ in range(3)]
+            await guests[0].acquire(guest("a"), 6144, 4, 16384, "ab-1/p-a")
+            await guests[1].acquire(guest("b"), 6144, 4, 16384, "ab-2/p-b")
+            queued = asyncio.create_task(guests[2].acquire(guest("c"), 6144, 4, 16384, "ab-3/p-c"))
+            await asyncio.sleep(0.1)
+            self.assertFalse(queued.done(), "a third 6 GiB guest does not fit a 16 GiB budget")
+            self.assertEqual([entry["label"] for entry in guests[2].waiting()], ["ab-3/p-c"])
             queued.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await queued
-            self.assertIsNone(slots[2].handle)
-            for slot in slots:
-                slot.release(True)
+            self.assertIsNone(guests[2].handle)
+            self.assertEqual(list(Path(root).glob("*.waiting")), [], "a cancelled guest leaves the line")
+            for admission in guests:
+                admission.release(True)
 
-    async def test_capacity_cannot_expand_while_another_session_owns_a_slot(self):
+    async def test_waiting_guest_starts_when_memory_frees(self):
         with tempfile.TemporaryDirectory() as root:
-            first, second = worker.Slot(Path(root)), worker.Slot(Path(root))
-            await first.acquire(1, "crucible-" + "a" * 32)
-            try:
-                with self.assertRaisesRegex(RuntimeError, "cannot change"):
-                    await second.acquire(2, "crucible-" + "b" * 32)
-            finally:
-                first.release(True)
+            first, second = worker.Admission(root), worker.Admission(root)
+            await first.acquire(guest("a"), 6144, 2, 8192, "first")
+            queued = asyncio.create_task(second.acquire(guest("b"), 4096, 2, 8192, "second"))
+            await asyncio.sleep(0.1)
+            self.assertFalse(queued.done())
+            first.release(True)
+            await asyncio.wait_for(queued, 3)
+            second.release(True)
+            self.assertEqual(sorted(path.name for path in Path(root).iterdir()), ["queue.lock"])
 
-    async def test_stale_owned_vm_removed_before_reusing_its_slot(self):
+    async def test_runs_with_different_concurrency_wait_instead_of_failing(self):
         with tempfile.TemporaryDirectory() as root:
-            old = worker.Slot(Path(root))
-            name = "crucible-" + "a" * 32
-            await old.acquire(1, name)
+            first, second = worker.Admission(root), worker.Admission(root)
+            await first.acquire(guest("a"), 1024, 1, 16384, "first")
+            queued = asyncio.create_task(second.acquire(guest("b"), 1024, 1, 16384, "second"))
+            await asyncio.sleep(0.1)
+            self.assertFalse(queued.done(), "a run allowing one guest waits while another is up")
+            first.release(True)
+            await asyncio.wait_for(queued, 3)
+            second.release(True)
+
+    async def test_a_guest_larger_than_the_budget_still_runs_alone(self):
+        with tempfile.TemporaryDirectory() as root:
+            alone = worker.Admission(root)
+            await asyncio.wait_for(alone.acquire(guest("a"), 32768, 2, 8192, "big"), 3)
+            alone.release(True)
+
+    async def test_line_is_first_come_first_served(self):
+        with tempfile.TemporaryDirectory() as root:
+            holder, big, small = worker.Admission(root), worker.Admission(root), worker.Admission(root)
+            await holder.acquire(guest("a"), 6144, 4, 8192, "holder")
+            big_waits = asyncio.create_task(big.acquire(guest("b"), 6144, 4, 8192, "big"))
+            await asyncio.sleep(0.1)
+            small_waits = asyncio.create_task(small.acquire(guest("c"), 1024, 4, 8192, "small"))
+            await asyncio.sleep(0.8)
+            self.assertFalse(small_waits.done(), "a later small guest does not overtake the first in line")
+            holder.release(True)
+            await asyncio.wait_for(big_waits, 3)
+            await asyncio.wait_for(small_waits, 3)
+            big.release(True)
+            small.release(True)
+
+    async def test_dead_owner_vm_is_removed_and_its_memory_freed(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = worker.Admission(root)
+            await old.acquire(guest("a"), 8192, 2, 8192, "old")
             old.release(False)
-            replacement = worker.Slot(Path(root))
+            replacement = worker.Admission(root)
             with patch.object(worker, "remove_owned", new_callable=AsyncMock) as remove:
-                await replacement.acquire(1, "crucible-" + "b" * 32)
-                remove.assert_awaited_once_with(name)
+                await asyncio.wait_for(replacement.acquire(guest("b"), 8192, 2, 8192, "new"), 3)
+                remove.assert_awaited_once_with(guest("a"))
             replacement.release(True)
+
+    async def test_vm_that_cannot_be_removed_keeps_its_memory_and_is_retried_later(self):
+        with tempfile.TemporaryDirectory() as root:
+            old = worker.Admission(root)
+            await old.acquire(guest("a"), 8192, 2, 8192, "old")
+            old.release(False)
+            waiting = worker.Admission(root)
+            with patch.object(worker, "remove_owned", new_callable=AsyncMock, side_effect=RuntimeError("still there")) as remove, redirect_stderr(io.StringIO()):
+                queued = asyncio.create_task(waiting.acquire(guest("b"), 8192, 2, 8192, "new"))
+                await asyncio.sleep(1.2)
+                self.assertFalse(queued.done())
+                remove.assert_awaited_once()
+                queued.cancel()
+                await asyncio.gather(queued, return_exceptions=True)
+            record = json.loads((Path(root) / f"{guest('a')}.json").read_text())
+            self.assertEqual(record["cleanupError"], "still there")
 
     async def test_refuses_unowned_cleanup_names(self):
         with self.assertRaisesRegex(ValueError, "Invalid owned"):
             await worker.remove_owned("user-database")
+
+    async def test_a_guest_that_will_not_stop_is_killed_and_the_worker_reports_it(self):
+        session = worker.Worker()
+        session.environment = SimpleNamespace(stop=AsyncMock(side_effect=RuntimeError("exec e3199f03 does not exist in container")))
+        session.admission = Mock()
+        with patch.object(worker, "remove_owned", new_callable=AsyncMock) as remove, redirect_stderr(io.StringIO()) as stderr:
+            await session.close()
+        remove.assert_awaited_once_with(session.name)
+        session.admission.release.assert_called_once_with(True)
+        self.assertIn("did not stop cleanly", stderr.getvalue())
 
 
 class BoundaryTests(unittest.TestCase):

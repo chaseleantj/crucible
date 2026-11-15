@@ -252,12 +252,12 @@ test("archives reject missing selected pages and development-server entrypoints"
   const { run, paths } = await prepareFixture(t);
   await materializeOutputs(run, { "index.html": '<script type="module" src="/src/main.ts"></script>' });
   const result = fixtureResult(run, { "without-candidate-skill": 6, "with-candidate-skill": 8 });
-  result.shots = { capturedAt: result.reportedAt, arms: Object.fromEntries(result.arms.map(({ label }) => [label, [{ page: "missing.html", desktop: null, phone: null }]])), omitted: {} };
+  result.shots = { capturedAt: result.reportedAt, arms: Object.fromEntries(result.arms.map(({ label }) => [label, [{ page: "Home", artifact: "missing.html", desktop: null, phone: null }]])), omitted: {} };
   await writeJson(join(run.runDir, "result.json"), result);
   await writeFile(join(run.runDir, "report.html"), "<h1>Comparison</h1>");
   await setRunState(run.runDir, "reported");
   await assert.rejects(archiveRun(run, paths.archiveRoot), /Selected final artifact is missing/);
-  for (const shots of Object.values(result.shots.arms)) shots[0]!.page = "index.html";
+  for (const shots of Object.values(result.shots.arms)) shots[0] = { page: "index.html", desktop: null, phone: null };
   await writeJson(join(run.runDir, "result.json"), result);
   await assert.rejects(archiveRun(run, paths.archiveRoot), /needs a build/);
   assert.deepEqual(await readdir(paths.archiveRoot), []);
@@ -350,6 +350,25 @@ test("archives use actual artifacts independently of slide labels and URL fragme
   for (const shots of Object.values(result.shots.arms)) shots[0]!.artifact = "../outside.html";
   await writeJson(join(run.runDir, "result.json"), result);
   await assert.rejects(archiveRun(run, join(root, "archive")), /leaves its folder/);
+});
+
+test("a page label is never read as a file: only the artifact field must name one", async (t) => {
+  const { run, root } = await prepareFixture(t);
+  await materializeOutputs(run, { "deck.html": "<!doctype html><h1>A finished deck</h1>", "server.py": "print('serve')\n" });
+  const result = fixtureResult(run, { "without-candidate-skill": 6, "with-candidate-skill": 8 });
+  // What a judge wrote for a server-backed app: labels, no artifact. One label
+  // reads like a path out of the folder, and one names a file that does exist.
+  result.shots = { capturedAt: new Date().toISOString(), omitted: {}, arms: Object.fromEntries(result.arms.map((arm) => [arm.label, [
+    { page: "Viewer – first photo (46.jpg)", desktop: null, phone: null },
+    { page: "../Grid (/)", desktop: null, phone: null },
+    { page: "deck.html", desktop: null, phone: null },
+  ]])) };
+  await withArchiveCaptures(run, result, "deck.html");
+  await writeJson(join(run.runDir, "result.json"), result);
+  await writeFile(join(run.runDir, "report.html"), "<h1>Comparison</h1>");
+  await setRunState(run.runDir, "reported");
+  const destination = await archiveRun(run, join(root, "archive"));
+  for (const arm of result.arms) assert.deepEqual(await readdir(join(destination, "outputs", arm.label)), ["deck.html"]);
 });
 
 test("visual archives require each arm's screenshot before publication", async (t) => {

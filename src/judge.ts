@@ -170,7 +170,8 @@ async function serveAndJudge(
     }
     throw error;
   } finally {
-    await session.close();
+    const leftOver = await session.close();
+    if (leftOver) process.stderr.write(`Judge: ${leftOver}\n`);
   }
 }
 

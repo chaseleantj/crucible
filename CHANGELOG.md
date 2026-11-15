@@ -9,6 +9,10 @@ The first public release.
 - Output collection no longer fails when an agent leaves a Python virtualenv, an absolute or escaping link, or a pipe in its workspace. The copy leaves those out and the report lists them.
 - `run`, `start`, and `judge` take `--detach`. The command continues in the background, in its own session, and writes its output to `runner.log` in the run directory. A closed terminal or agent session no longer takes the credential brokers, and with them every running agent, down. `crucible run <run-id>` continues a prepared run.
 - Folders in the archive root whose names start with an underscore, such as `_experiments/`, are not archive entries. `check`, `list`, the dashboard, and `prune` skip them.
+- Guests from every run on the Mac share one queue that admits a guest only while the running guests' memory leaves room for it, so runs started together wait their turn instead of overcommitting the Mac or rejecting each other's settings. `crucible status` shows the queue. `guestMemoryMb` in the config file sets the budget.
+- A producer the environment failed is relaunched once automatically: a guest that would not boot or run a command, a setup command that failed on a network error, or a 5xx from the model API or gateway. The report names each relaunch.
+- A guest that will not stop is killed instead, and a guest that cannot be cleaned up no longer ends the runner. `crucible status` calls a running run whose runner process has died `dead`.
+- A screenshot index entry without `artifact` is a label, not a path: archiving no longer fails on a label such as "Viewer – first photo (46.jpg)".
 - Runtime setup pins Harbor and builds the guest image. `sandbox: false` and host `nodeModules` sharing now give explicit migration errors.
 
 - `crucible run` prepares, produces, judges, reports, and archives an experiment in one command. Each step also has its own command.

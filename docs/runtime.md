@@ -3,13 +3,16 @@
 | Setting | Default or limit | Scope |
 | --- | --- | --- |
 | Arms per experiment | 1–10 | Includes the reference arm |
-| Active VMs (`runtime.concurrency`) | 2 | Shared across Crucible processes under the same macOS user |
+| Active VMs (`runtime.concurrency`) | 2 | Across every Crucible process of the same macOS user |
+| Guest memory on this Mac (`guestMemoryMb` in the config file) | All but a quarter of the Mac's memory, and at least 8 GiB left over | Across every Crucible process of the same macOS user |
 | CPUs (`runtime.cpus`) | 2 | Per active VM |
 | Memory (`runtime.memoryMb`) | 4096 MiB (4 GiB) | Per active VM |
 | Producer timeout | 120 minutes | Per producer |
 | Judge timeout | 30 minutes | Per judge |
 
-A ten-arm experiment still runs at most two arms at once with these defaults. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. Guests are deleted after output collection. Queue, boot, and setup time are excluded from reported agent time.
+A ten-arm experiment still runs at most two arms at once with these defaults. The remaining arms queue without starting VMs.
+
+Every guest, from every run on the Mac, joins one queue, first come first served. A guest starts when fewer guests are running than its run's `runtime.concurrency` allows and their memory plus its own fits the guest memory budget. So two runs started together share the Mac rather than each taking its full allowance, and a run with different settings waits instead of failing. On a 24 GiB Mac the budget is 16 GiB: two 6 GiB guests run, and a third waits. A guest larger than the whole budget still runs, alone. `crucible status` shows the queue while a run is at work: which guests hold memory, how much of the budget is in use, and each waiting guest's place in line. The queue lives in `~/.local/state/crucible/guests`. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. Guests are deleted after output collection. Queue, boot, and setup time are excluded from reported agent time.
 
 Set resources in the **experiment YAML**, independently of the number of arms:
 
@@ -20,9 +23,9 @@ runtime:
   memoryMb: 4096
 ```
 
-Omitted fields keep their defaults. These values must be positive integers; concurrency has no fixed software maximum. Simultaneous runs must agree on concurrency, and a conflicting setting is rejected while slots are occupied. Two default VMs have 8 GiB of configured guest memory in total, plus host overhead.
+Omitted fields keep their defaults. These values must be positive integers; concurrency has no fixed software maximum. Two default VMs have 8 GiB of configured guest memory in total, plus host overhead. To change how much memory guests may take on this Mac, set `guestMemoryMb` in the config file; `crucible config` shows the value in force.
 
-For small tasks, `cpus: 1` and `memoryMb: 2048` may suffice. Increasing concurrency to 10 configures 40 GiB of guest memory at the default size, or 20 GiB at 2048 MiB. Allow room for macOS, other apps, and VM overhead, and measure the actual workload before increasing concurrency. Crucible does not automatically choose resources based on the task.
+For small tasks, `cpus: 1` and `memoryMb: 2048` may suffice. Increasing concurrency to 10 asks for 40 GiB of guest memory at the default size, or 20 GiB at 2048 MiB; the guest memory budget holds the rest back until memory frees. Measure the actual workload before increasing concurrency. Crucible does not automatically choose resources based on the task.
 
 For browser-heavy 3D tasks, start with `memoryMb: 8192` per VM. Multiple Chromium captures using software rendering can exhaust a 4 GiB guest. Producer and judge instructions ask agents to capture sequentially and close each browser before opening the next; the memory limit below is enforced even if an agent ignores that guidance.
 
@@ -36,7 +39,19 @@ Collection first copies the workspace inside the guest, leaving out anything the
 
 Failed execution triggers partial-output collection before VM cleanup. A `recovery-*` directory beside the agent logs retains the output and `failure.json` across later relaunches. If collection fails, the diagnosis remains with `collected: false`. These snapshots are unfinished work and are not scored. Host runtime configuration and frozen judge inputs are excluded from judge recovery snapshots.
 
-Log-read transport timeouts have bounded retries; they are separate from the producer's time budget and from confirmed OOM. If a VM is still present, `container logs --boot <name>` exposes its kernel log. Automatic model reruns and memory increases are not enabled: adjust the experiment's resources and prepare a new run so its recorded configuration describes the comparison accurately.
+Log-read transport timeouts have bounded retries; they are separate from the producer's time budget and from confirmed OOM. If a VM is still present, `container logs --boot <name>` exposes its kernel log. Memory increases are never automatic: adjust the experiment's resources and prepare a new run so its recorded configuration describes the comparison accurately.
+
+### Infrastructure failures
+
+A producer the environment failed, rather than its own work, is relaunched once, automatically, 60 seconds later. The relaunch is the same one `crucible start` does: a fresh workspace from the frozen copies and a fresh guest. These count as the environment's failures:
+
+- the guest would not boot, could not run a command, or its worker died
+- a setup command failed on a network error: DNS, a refused, reset or timed-out connection, a server's 5xx, or a download cut short so its hash no longer matches
+- the agent stopped on a 5xx or an overload from the model API or the inference gateway, or on a request to it that broke in transit (a connection error, or a response cut short)
+
+A producer that ran out of memory, timed out, or failed on its own work is not relaunched, nor is a setup command that failed for any other reason. A failed second attempt fails the producer as before. The first attempt's logs move to `attempts/<producer>-1/` in the run, so the report's time and tokens count only the attempt that finished, and the report's integrity section names every relaunch and its cause.
+
+A guest that will not stop, such as one whose `container stop` fails with "exec … does not exist", is killed and deleted instead. If even that fails, the run carries on: the producer's result stands, the leftover is noted in the run's events, and the guest queue removes the VM before it admits the next guest, counting its memory until then.
 
 ## Isolation and credentials
 

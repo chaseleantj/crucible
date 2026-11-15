@@ -40,8 +40,8 @@ export async function archiveRun(run: ResolvedRun, destinationRoot = pathsConfig
         if (!(await realpath(build)).startsWith(await realpath(workspace) + sep)) {
           throw new UserError(`Build directory leaves its workspace: ${buildDirectory}`);
         }
-        const captured = result.shots?.arms[label]?.map((shot) => shot.artifact ?? shot.page);
-        const pages = captured?.length ? captured : (await listFiles(build)).filter((path) => /\.html?$/i.test(path));
+        const captured = capturedPages(result, label);
+        const pages = captured.length ? captured : (await listFiles(build)).filter((path) => /\.html?$/i.test(path)).map(required);
         if (!pages.length) throw new UserError(`Build directory has no final HTML pages: ${build}`);
         await copyArtifacts(build, join(stage, "outputs", label), pages);
       } else if (await isDirectory(workspace)) {
@@ -105,15 +105,31 @@ export async function archiveRun(run: ResolvedRun, destinationRoot = pathsConfig
 }
 
 /** A capture limit must not discard an unjudged arm's other deliverables. */
-function finalArtifacts(result: RunResult, label: string, files: string[]): string[] {
-  const captured = result.shots?.arms[label]?.map((shot) => shot.artifact ?? shot.page) ?? [];
+/**
+ * A file the archive keeps. An index's artifact field names a file, which must
+ * exist. A page is a display label or a route; it is kept only when it happens
+ * to name a file, as indexes written before the artifact field did.
+ */
+interface FinalPage {
+  path: string;
+  required: boolean;
+}
+
+const required = (path: string): FinalPage => ({ path, required: true });
+
+function capturedPages(result: RunResult, label: string): FinalPage[] {
+  return (result.shots?.arms[label] ?? []).map((shot) => shot.artifact ? required(shot.artifact) : { path: shot.page, required: false });
+}
+
+function finalArtifacts(result: RunResult, label: string, files: string[]): FinalPage[] {
+  const captured = capturedPages(result, label);
   if (isJudged(result) && captured.length > 0) return captured;
   const outputs = files.filter((path) => isViewableArtifact(path) || /\.(py|ts|tsx|jsx|js|mjs|sh|go|rs|c|cpp|h|java|rb|sql)$/i.test(path));
-  return [...new Set([...captured, ...outputs])];
+  return [...captured, ...outputs.filter((path) => !captured.some((page) => page.path === path)).map(required)];
 }
 
 /** Only explicit local references travel with the final pages; no source-tree copy. */
-async function copyArtifacts(source: string, destination: string, pages: string[]): Promise<void> {
+async function copyArtifacts(source: string, destination: string, pages: FinalPage[]): Promise<void> {
   const copied = new Set<string>();
   /** Bare module specifiers resolve through the page's import map; the map travels down to every module the page reaches. */
   async function copy(path: string, finalPage = false, importMap: ImportMap = new Map()): Promise<void> {
@@ -142,10 +158,14 @@ async function copyArtifacts(source: string, destination: string, pages: string[
     }
   }
   for (const page of pages) {
-    if (/^(?:[a-z][\w+.-]*:|\/)/i.test(page)) continue;
-    const artifact = page.split(/[?#]/)[0]!;
-    if (!artifact || !(await stat(inside(source, artifact)).catch(() => null))?.isFile()) {
-      throw new UserError(`Selected final artifact is missing: ${page}. Set the screenshot index artifact field to the actual file relative to its output folder, then run crucible report and archive again.`);
+    if (/^(?:[a-z][\w+.-]*:|\/)/i.test(page.path)) continue;
+    const artifact = page.path.split(/[?#]/)[0]!;
+    // A label is not a path, so one that reads like a path out of the folder is skipped, not refused.
+    if (!page.required && !resolve(source, artifact).startsWith(resolve(source) + sep)) continue;
+    const exists = !!artifact && !!(await stat(inside(source, artifact)).catch(() => null))?.isFile();
+    if (!exists && !page.required) continue;
+    if (!exists) {
+      throw new UserError(`Selected final artifact is missing: ${page.path}. Set the screenshot index artifact field to the actual file relative to its output folder, then run crucible report and archive again.`);
     }
     await copy(artifact, true);
   }

@@ -4,7 +4,7 @@
 // storage roots, so the order is experiment > environment > this file > the
 // defaults below.
 import { readFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, totalmem } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { UserError } from "./errors.js";
@@ -28,6 +28,8 @@ export interface UserConfig {
   };
   /** A node_modules folder linked into every workspace, so frozen skills' scripts resolve their packages; null for none. */
   nodeModules: string | null;
+  /** How much memory, in MiB, the Linux guests of every run on this Mac may hold at once. */
+  guestMemoryMb: number;
 }
 
 /** Where a value came from: a default, the config file, or the named environment variable. */
@@ -44,8 +46,8 @@ export interface LoadedUserConfig {
 
 /** Every setting, by the dotted name `crucible config` shows it under. */
 export const SETTINGS = ["runsRoot", "tempRoot", "archiveRoot", "skills.root", "skills.shared", "skills.excludeCategories",
-  "skills.exclude", "subagents.root", "subagents.exclude", "nodeModules"] as const;
-const FILE_KEYS = new Set(["runsRoot", "tempRoot", "archiveRoot", "skills", "subagents", "nodeModules"]);
+  "skills.exclude", "subagents.root", "subagents.exclude", "nodeModules", "guestMemoryMb"] as const;
+const FILE_KEYS = new Set(["runsRoot", "tempRoot", "archiveRoot", "skills", "subagents", "nodeModules", "guestMemoryMb"]);
 const SKILLS_KEYS = new Set(["root", "shared", "excludeCategories", "exclude"]);
 const SUBAGENTS_KEYS = new Set(["root", "exclude"]);
 
@@ -59,7 +61,14 @@ function defaults(): UserConfig {
     skills: { root: join(home, ".claude", "skills"), shared: [], excludeCategories: [], exclude: [] },
     subagents: { root: join(home, ".claude", "agents"), exclude: [] },
     nodeModules: null,
+    guestMemoryMb: defaultGuestMemoryMb(),
   };
+}
+
+/** All of this Mac's memory but what macOS, the browser, and each run's host side need: a quarter, and at least 8 GiB. */
+export function defaultGuestMemoryMb(totalBytes = totalmem()): number {
+  const totalMb = Math.floor(totalBytes / 1024 / 1024);
+  return Math.max(1024, totalMb - Math.max(8192, Math.ceil(totalMb / 4)));
 }
 
 /** The storage roots an environment variable may override, and which one. */
@@ -117,7 +126,7 @@ function readFileValues(value: ObjectValue, base: string, values: UserConfig, so
   };
   const names = (field: unknown, label: string) => unique(optionalStringArray(field, label));
   const given: Record<(typeof SETTINGS)[number], unknown> = {
-    runsRoot: value.runsRoot, tempRoot: value.tempRoot, archiveRoot: value.archiveRoot, nodeModules: value.nodeModules,
+    runsRoot: value.runsRoot, tempRoot: value.tempRoot, archiveRoot: value.archiveRoot, nodeModules: value.nodeModules, guestMemoryMb: value.guestMemoryMb,
     "skills.root": skills.root, "skills.shared": skills.shared, "skills.excludeCategories": skills.excludeCategories,
     "skills.exclude": skills.exclude, "subagents.root": subagents.root, "subagents.exclude": subagents.exclude,
   };
@@ -126,6 +135,12 @@ function readFileValues(value: ObjectValue, base: string, values: UserConfig, so
   values.tempRoot = path(value.tempRoot, "tempRoot") ?? values.tempRoot;
   values.archiveRoot = path(value.archiveRoot, "archiveRoot") ?? values.archiveRoot;
   values.nodeModules = path(value.nodeModules, "nodeModules") ?? values.nodeModules;
+  if (value.guestMemoryMb !== undefined) {
+    if (typeof value.guestMemoryMb !== "number" || !Number.isSafeInteger(value.guestMemoryMb) || value.guestMemoryMb < 1) {
+      throw new UserError("guestMemoryMb must be a positive integer number of MiB");
+    }
+    values.guestMemoryMb = value.guestMemoryMb;
+  }
   values.skills.root = path(skills.root, "skills.root") ?? values.skills.root;
   if (skills.shared !== undefined) values.skills.shared = optionalStringArray(skills.shared, "skills.shared").map((folder) => resolvePath(folder, base));
   if (skills.excludeCategories !== undefined) values.skills.excludeCategories = names(skills.excludeCategories, "skills.excludeCategories");

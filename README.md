@@ -93,6 +93,7 @@ skills:
   root: ~/.claude/skills          # the skills every arm starts with, unless it runs clean
   exclude: [crucible]             # skills no arm receives
 archiveRoot: ~/.crucible/archive  # where finished results are saved
+guestMemoryMb: 16384              # memory all runs' guests may hold at once; default: all but a quarter of this Mac's
 ```
 
 `crucible config` prints every setting and where it came from.

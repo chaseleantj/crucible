@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { authProblem, prepareRuntimeDirectories } from "./adapters.js";
@@ -6,7 +6,7 @@ import { BROWSER_MEMORY_GUIDANCE, executeAgent, holdSystemAwake, processMatches,
 import { auditRun } from "./audit.js";
 import { armChanges, recordBaseline } from "./baseline.js";
 import { armFor, assertGuestCompatible, producerFor, runtimeFor, taskFor } from "./config.js";
-import { UserError, errorMessage } from "./errors.js";
+import { InfrastructureError, UserError, errorMessage, isInfrastructureFailure } from "./errors.js";
 import { collectProjectInstructions, copyTree, makeReadOnly, removeTree } from "./files.js";
 import { agentAtWork } from "./health.js";
 import { readJson, writeJson } from "./json.js";
@@ -14,7 +14,7 @@ import { harborChecks, memoryFailure, openHarbor, type HarborSession } from "./h
 import { COLLECTION_FILE, collectAgentOutput } from "./recovery.js";
 import { skillLoader, type SkillCatalogEntry } from "./skills.js";
 import { subagentLoader, type SubagentCatalogEntry } from "./subagents.js";
-import { appendRunEvent, readRunState, resetProducer, setRunState, trackAgent, updateJudge, updateProducer } from "./state.js";
+import { appendRunEvent, readRunState, recordRunner, resetProducer, setRunState, trackAgent, updateJudge, updateProducer } from "./state.js";
 import type { AgentName, ProducerStatus, ResolvedRun, StartCheck } from "./types.js";
 
 export async function startRun(run: ResolvedRun): Promise<void> {
@@ -34,10 +34,7 @@ export async function startRun(run: ResolvedRun): Promise<void> {
   // failed after them. Only that step is left to redo.
   if (pending.length === 0) return finishRun(run);
 
-  for (const producerId of pending) {
-    await materializeWorkspace(run, producerId);
-    await resetProducer(run.runDir, producerId);
-  }
+  for (const producerId of pending) await prepareLaunch(run, producerId);
   const checks = await runStartChecks(run, pending.filter((id) => !armFor(run.config, run.assignment.arms[id]!).reuse));
   await writeJson(join(run.runDir, "checks.json"), { checkedAt: new Date().toISOString(), checks });
   const failed = checks.filter((check) => !check.passed);
@@ -46,18 +43,75 @@ export async function startRun(run: ResolvedRun): Promise<void> {
   }
 
   await setRunState(run.runDir, "running");
-  const results = await Promise.all(pending.map(async (producerId) => ({ producerId, error: await runProducer(run, producerId) })));
-  if ((await readRunState(run.runDir)).state === "stopped") return;
-  const failures = results.filter((result) => result.error);
-  if (failures.length > 0) {
+  await recordRunner(run.runDir);
+  try {
+    const results = await Promise.all(pending.map(async (producerId) => ({ producerId, error: await produce(run, producerId) })));
+    if ((await readRunState(run.runDir)).state === "stopped") return;
+    const failures = results.filter((result) => result.error);
+    if (failures.length > 0) {
+      await setRunState(run.runDir, "failed", "running");
+      throw new UserError([
+        "One or more producers failed:",
+        ...failures.map((failure) => `- ${failure.producerId}: ${failure.error}`),
+        `Relaunch the failed arms with: crucible start ${run.runId}`,
+      ].join("\n"));
+    }
+    await finishRun(run);
+  } catch (error) {
+    // Whatever stops this runner, the run must not stay "running" with nobody driving it.
     await setRunState(run.runDir, "failed", "running");
-    throw new UserError([
-      "One or more producers failed:",
-      ...failures.map((failure) => `- ${failure.producerId}: ${failure.error}`),
-      `Relaunch the failed arms with: crucible start ${run.runId}`,
-    ].join("\n"));
+    throw error;
   }
-  await finishRun(run);
+}
+
+/** Pause before an automatic relaunch, so a gateway or network hiccup has passed. */
+export const RELAUNCH_DELAY_MS = 60_000;
+
+/**
+ * One producer, relaunched once by the runner itself when the environment
+ * failed it: the guest, its network during setup, or the inference gateway. The
+ * relaunch is the same one `crucible start` does. A producer that failed on its
+ * own work is not relaunched.
+ */
+async function produce(run: ResolvedRun, producerId: string): Promise<string | null> {
+  const failure = await relaunchOnce(() => runProducer(run, producerId), async (first) => {
+    const time = new Date().toISOString();
+    await appendRunEvent(run.runDir, { time, producer: producerId, kind: "producer.relaunched", summary: first.message });
+    // Waiting to start again, so the run still reads as at work.
+    await updateProducer(run.runDir, producerId, { state: "ready", relaunchAt: new Date(Date.now() + RELAUNCH_DELAY_MS).toISOString() });
+    process.stderr.write(`${producerId}: infrastructure failure, relaunching once in ${RELAUNCH_DELAY_MS / 1000}s: ${firstLine(first.message)}\n`);
+    await new Promise((resolve) => setTimeout(resolve, RELAUNCH_DELAY_MS));
+    if (await producerStopped(run, producerId)) return false;
+    await prepareLaunch(run, producerId);
+    return true;
+  });
+  return failure?.message ?? null;
+}
+
+/** Why a producer failed, and whether the environment rather than the producer is to blame. */
+export interface ProducerFailure {
+  message: string;
+  infrastructure: boolean;
+}
+
+/** The retry policy on its own: one more launch after an infrastructure failure, if `prepare` lets it go ahead. */
+export async function relaunchOnce(
+  launch: () => Promise<ProducerFailure | null>,
+  prepare: (failure: ProducerFailure) => Promise<boolean>,
+): Promise<ProducerFailure | null> {
+  const first = await launch();
+  if (!first?.infrastructure || !await prepare(first)) return first;
+  const second = await launch();
+  return second && { ...second, message: `${second.message} (after one automatic relaunch)` };
+}
+
+async function producerStopped(run: ResolvedRun, producerId: string): Promise<boolean> {
+  const view = await readRunState(run.runDir);
+  return view.state === "stopped" || view.producers[producerId]?.state === "stopped";
+}
+
+function firstLine(text: string): string {
+  return text.split("\n")[0]!.slice(0, 300);
 }
 
 /** What happens once every producer is complete: the audit, and the state that lets the judge begin. */
@@ -73,9 +127,15 @@ async function finishRun(run: ResolvedRun): Promise<void> {
 
 /**
  * A producer workspace is always built the same way, from the pristine copies
- * frozen at prepare time. Relaunching a failed arm is therefore just building
- * it again — there is no separate retry path.
+ * frozen at prepare time. Relaunching a failed arm, by hand or automatically,
+ * is therefore just building it again, with the failed attempt's logs set aside.
  */
+async function prepareLaunch(run: ResolvedRun, producerId: string): Promise<void> {
+  await setAsideAttempt(run.runDir, producerId);
+  await materializeWorkspace(run, producerId);
+  await resetProducer(run.runDir, producerId);
+}
+
 async function materializeWorkspace(run: ResolvedRun, producerId: string): Promise<void> {
   const producerDir = join(run.tempDir, producerId);
   await removeTree(producerDir);
@@ -84,6 +144,20 @@ async function materializeWorkspace(run: ResolvedRun, producerId: string): Promi
   await copyTree(join(run.runDir, "frozen", producerId, "context"), join(producerDir, ".context"));
   await makeReadOnly(join(producerDir, ".context"));
   await prepareRuntimeDirectories(join(producerDir, ".runtime"));
+}
+
+/**
+ * An earlier attempt's logs move to attempts/<producer>-<n>, so the next
+ * attempt's logs, and the tokens counted from them, are its own.
+ */
+async function setAsideAttempt(runDir: string, producerId: string): Promise<void> {
+  const logDir = join(runDir, "producers", producerId);
+  if (!(await stat(logDir).catch(() => null))?.isDirectory()) return;
+  await mkdir(join(runDir, "attempts"), { recursive: true });
+  const earlier = await readdir(join(runDir, "attempts"));
+  let attempt = 1;
+  while (earlier.includes(`${producerId}-${attempt}`)) attempt++;
+  await rename(logDir, join(runDir, "attempts", `${producerId}-${attempt}`));
 }
 
 async function runStartChecks(run: ResolvedRun, pending: string[]): Promise<StartCheck[]> {
@@ -114,7 +188,7 @@ export async function openAgentSession(run: ResolvedRun, id: string, directory: 
   const requestedAt = new Date().toISOString();
   const update = (patch: Partial<ProducerStatus>) => id.startsWith("j-") ? updateJudge(run.runDir, patch) : updateProducer(run.runDir, id, patch);
   const session = await openHarbor({
-    workspace: directory, cpus: runtime.cpus, memoryMb: runtime.memoryMb, maxConcurrent: runtime.concurrency,
+    workspace: directory, cpus: runtime.cpus, memoryMb: runtime.memoryMb, maxConcurrent: runtime.concurrency, label: `${run.runId}/${id}`,
     onStarted: async ({ pid }) => {
       const processStartedAt = await processStartTime(pid);
       await update({ state: "running", pid, ...(processStartedAt ? { processStartedAt } : {}) });
@@ -139,7 +213,8 @@ export async function openAgentSession(run: ResolvedRun, id: string, directory: 
     if (readiness.code !== 0) throw new UserError(`Guest ${agent} CLI is unavailable: ${readiness.stderr}`);
     return session;
   } catch (error) {
-    await session.close();
+    const leftOver = await session.close();
+    if (leftOver) process.stderr.write(`${id}: ${leftOver}\n`);
     throw error;
   }
 }
@@ -165,8 +240,23 @@ async function uploadGuestCatalogs(session: HarborSession, directory: string): P
   }
 }
 
-/** Runs one producer to completion and returns the failure cause, or null on success. */
-async function runProducer(run: ResolvedRun, producerId: string): Promise<string | null> {
+/**
+ * Runs one producer to completion and returns why it failed, or null on
+ * success. It never throws: one producer's trouble must not end the runner
+ * while the others are still at work.
+ */
+async function runProducer(run: ResolvedRun, producerId: string): Promise<ProducerFailure | null> {
+  try {
+    return await launchProducer(run, producerId);
+  } catch (error) {
+    const message = `Runner error: ${errorMessage(error)}`;
+    const completedAt = new Date().toISOString();
+    await updateProducer(run.runDir, producerId, { state: "failed", completedAt, lastActivityAt: completedAt, error: message }).catch(() => {});
+    return { message, infrastructure: false };
+  }
+}
+
+async function launchProducer(run: ResolvedRun, producerId: string): Promise<ProducerFailure | null> {
   const producerDir = join(run.tempDir, producerId);
   // The producer and its setup commands start in the project, the way a real
   // session does, so relative paths and hooks behave as they would there.
@@ -185,11 +275,11 @@ async function runProducer(run: ResolvedRun, producerId: string): Promise<string
     return null;
   }
   const config = producerFor(run.config.producer, arm);
-  const fail = async (message: string) => {
+  const fail = async (failure: ProducerFailure): Promise<ProducerFailure> => {
     const completedAt = new Date().toISOString();
-    await updateProducer(run.runDir, producerId, { state: "failed", completedAt, lastActivityAt: completedAt, error: message });
-    await appendRunEvent(run.runDir, { time: completedAt, producer: producerId, kind: "agent.failed", summary: message });
-    return message;
+    await updateProducer(run.runDir, producerId, { state: "failed", completedAt, lastActivityAt: completedAt, error: failure.message });
+    await appendRunEvent(run.runDir, { time: completedAt, producer: producerId, kind: "agent.failed", summary: failure.message });
+    return failure;
   };
 
   let result: AgentExecutionResult;
@@ -202,7 +292,7 @@ async function runProducer(run: ResolvedRun, producerId: string): Promise<string
     }
     session = await openAgentSession(run, producerId, producerDir, config.agent);
     const setupFailure = await runSetup({ run, id: producerId, directory: producerDir, cwd: sourceDir, runtimeDir, logDir, config, session });
-    if (setupFailure) throw new UserError(setupFailure);
+    if (setupFailure) throw setupFailure.infrastructure ? new InfrastructureError(setupFailure.message) : new UserError(setupFailure.message);
     // Freeze the baseline after setup, matching the files the agent will see.
     await session.collect("source");
     await recordBaseline(run, producerId);
@@ -227,11 +317,15 @@ async function runProducer(run: ResolvedRun, producerId: string): Promise<string
         message += `; partial output collection failed: ${errorMessage(collectionError)}`;
       }
     }
-    return await fail(message);
+    return await fail({ message, infrastructure: isInfrastructureFailure(error) });
   } finally {
-    await session?.close();
+    const leftOver = await session?.close();
+    if (leftOver) {
+      await appendRunEvent(run.runDir, { time: new Date().toISOString(), producer: producerId, kind: "guest.left-over", summary: leftOver });
+      process.stderr.write(`${producerId}: ${leftOver}\n`);
+    }
   }
-  if ((await readRunState(run.runDir)).producers[producerId]?.state === "stopped") return "Stopped by user";
+  if ((await readRunState(run.runDir)).producers[producerId]?.state === "stopped") return { message: "Stopped by user", infrastructure: false };
 
   const outcome = completionOutcome(result, result.timedOut && await changedSource(run, producerId));
   await updateProducer(run.runDir, producerId, {
@@ -255,7 +349,19 @@ async function runProducer(run: ResolvedRun, producerId: string): Promise<string
     wallTimeMs: Date.parse(result.completedAt) - Date.parse(result.startedAt),
     usage: result.usage,
   });
-  return outcome.error ?? null;
+  return outcome.error ? { message: outcome.error, infrastructure: gatewayFailure(result.terminalSummary) } : null;
+}
+
+/**
+ * The agent's last words name a failure of the model API or the inference
+ * gateway in front of it, which a later attempt usually gets past: a 5xx or an
+ * overload, or a request that broke in transit, such as a connection error or
+ * a response cut short ("ZlibError fetching").
+ */
+export function gatewayFailure(summary: string | undefined): boolean {
+  if (!summary) return false;
+  return /\b(?:API Error|status code|unexpected status|HTTP)\D{0,12}5\d\d\b|\b5\d\d (?:Bad Gateway|Service Unavailable|Gateway Time-?out|Internal Server Error)\b|overloaded_error/i.test(summary)
+    || /\bAPI Error: (?:Connection error|Request timed out|[^\n]*\bfetching\b|[^\n]*(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up|fetch failed|stream disconnected))/i.test(summary);
 }
 
 // A timeout is a safety net, not a verdict: if the producer changed the source,

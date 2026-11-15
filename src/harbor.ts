@@ -1,21 +1,28 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { processExists } from "./agent.js";
 import { RUNNER_ROOT } from "./paths.js";
 import type { StartCheck } from "./types.js";
+import { loadUserConfig } from "./user-config.js";
 
 const RUNTIME = join(RUNNER_ROOT, "runtime");
 const PYTHON = join(homedir(), ".local", "share", "crucible", "harbor", "venv", "bin", "python");
-const CLOSE_TIMEOUT_MS = 60_000;
+/** The worker's own cleanup, a stop and then a forced kill and delete, finishes well inside this. */
+const CLOSE_TIMEOUT_MS = 120_000;
+/** Where every Crucible process of this user queues its guests; worker.py's Admission owns the layout. */
+export const GUEST_QUEUE = join(homedir(), ".local", "state", "crucible", "guests");
 
 export interface HarborOptions {
   workspace: string;
   cpus: number;
   memoryMb: number;
   maxConcurrent: number;
+  /** Who the guest is for, as the queue shows it: run id and agent id. */
+  label: string;
   signal?: AbortSignal;
   onStarted?: (process: { pid: number }) => void | Promise<void>;
 }
@@ -71,7 +78,7 @@ export class HarborSession {
   private readonly pending = new Map<number, Pending>();
   private readonly exited: Promise<void>;
   private closed = false;
-  private closing?: Promise<void>;
+  private closing?: Promise<string | null>;
   private diagnostic = "";
   private exitFailure?: Error;
 
@@ -163,16 +170,19 @@ export class HarborSession {
     return (await this.request<{ omitted?: string[] }>("collect", { relative: relativePath })).omitted ?? [];
   }
 
-  close(): Promise<void> {
+  /**
+   * Ends the session and removes its guest. A guest that would not go away is a
+   * warning, never a failure: the agent's work is already decided, and the queue
+   * removes a left-over VM before it admits the next guest.
+   */
+  close(): Promise<string | null> {
     if (this.closing) return this.closing;
     this.closing = (async () => {
       if (!this.closed) this.process.stdin.end();
       const timeout = setTimeout(() => this.process.kill("SIGKILL"), CLOSE_TIMEOUT_MS);
-      try {
-        await this.exited;
-        if (this.exitFailure) throw this.exitFailure;
-      }
+      try { await this.exited; }
       finally { clearTimeout(timeout); }
+      return this.exitFailure ? `Guest cleanup did not finish; the next guest admission removes the VM. ${this.exitFailure.message}` : null;
     })();
     return this.closing;
   }
@@ -210,7 +220,9 @@ export async function openHarbor(options: HarborOptions): Promise<HarborSession>
     await options.onStarted?.({ pid: session.pid });
     options.signal?.throwIfAborted();
     const { signal: _signal, onStarted: _onStarted, ...request } = options;
-    const ready = await session.request<{ workspace: string; hostAddress: string; name: string; metadata?: Record<string, unknown> }>("start", request);
+    const ready = await session.request<{ workspace: string; hostAddress: string; name: string; metadata?: Record<string, unknown> }>("start", {
+      ...request, queue: GUEST_QUEUE, budgetMb: loadUserConfig().values.guestMemoryMb,
+    });
     session.hostAddress = ready.hostAddress;
     session.name = ready.name;
     session.metadata = ready.metadata ?? {};
@@ -221,4 +233,35 @@ export async function openHarbor(options: HarborOptions): Promise<HarborSession>
   } finally {
     options.signal?.removeEventListener("abort", cancel);
   }
+}
+
+export interface QueuedGuest {
+  name: string;
+  label: string;
+  memoryMb: number;
+  /** When it joined the line, or started; seconds since the epoch. */
+  since: number;
+  /** Its worker is gone but the VM could not be removed yet; it still counts against the budget. */
+  leftOver: boolean;
+}
+
+/** The Mac-wide guest queue as `crucible status` shows it: the guests holding memory, then the line. */
+export function guestQueue(directory = GUEST_QUEUE): { running: QueuedGuest[]; waiting: QueuedGuest[]; budgetMb: number } {
+  const read = (suffix: string) => {
+    let names: string[];
+    try { names = readdirSync(directory).filter((name) => name.endsWith(suffix)); }
+    catch { return []; }
+    return names.flatMap((name) => {
+      try {
+        const entry = JSON.parse(readFileSync(join(directory, name), "utf8")) as Omit<QueuedGuest, "leftOver"> & { pid: number };
+        return [{ name: entry.name, label: entry.label, memoryMb: entry.memoryMb, since: entry.since, leftOver: !processExists(entry.pid), pid: entry.pid }];
+      } catch { return []; }
+    }).sort((a, b) => a.since - b.since || a.name.localeCompare(b.name));
+  };
+  const strip = ({ pid: _pid, ...guest }: QueuedGuest & { pid: number }): QueuedGuest => guest;
+  return {
+    running: read(".json").map(strip),
+    waiting: read(".waiting").filter((guest) => !guest.leftOver).map(strip),
+    budgetMb: loadUserConfig().values.guestMemoryMb,
+  };
 }
