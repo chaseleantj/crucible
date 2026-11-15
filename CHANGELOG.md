@@ -9,6 +9,7 @@ The first public release.
 - Output collection no longer fails when an agent leaves a Python virtualenv, an absolute or escaping link, or a pipe in its workspace. The copy leaves those out and the report lists them.
 - `run`, `start`, and `judge` take `--detach`. The command continues in the background, in its own session, and writes its output to `runner.log` in the run directory. A closed terminal or agent session no longer takes the credential brokers, and with them every running agent, down. `crucible run <run-id>` continues a prepared run.
 - Folders in the archive root whose names start with an underscore, such as `_experiments/`, are not archive entries. `check`, `list`, the dashboard, and `prune` skip them.
+- When the provider's connection breaks mid-reply, the credential broker breaks the agent's connection too, instead of ending the reply cleanly. A cut-short compressed reply used to stop Claude Code with "ZlibError fetching"; it now sees a lost connection and retries.
 - Runtime setup pins Harbor and builds the guest image. `sandbox: false` and host `nodeModules` sharing now give explicit migration errors.
 
 - `crucible run` prepares, produces, judges, reports, and archives an experiment in one command. Each step also has its own command.

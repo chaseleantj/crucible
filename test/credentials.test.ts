@@ -4,6 +4,7 @@ import http2 from "node:http2";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import { secondsLeft, standInToken, startBroker, tokenClaims } from "../src/credentials.js";
 
 /** A provider that records what reached it and answers with the path it saw. */
@@ -68,6 +69,49 @@ test("a credential that cannot be read fails the request, not the run", async (t
   assert.equal(response.status, 503);
   assert.match(await response.text(), /login gone/);
   assert.equal(provider.seen.length, 0);
+});
+
+test("a reply that breaks off upstream breaks the agent's connection, never ends it cleanly", async (t) => {
+  // A truncated compressed body that ends cleanly is what Claude Code reports
+  // as "ZlibError fetching" and does not retry; a broken connection it retries.
+  for (const drop of ["resetAndDestroy", "destroy"] as const) {
+    const provider = http.createServer((request, response) => {
+      request.resume();
+      request.on("end", () => {
+        const body = gzipSync(Buffer.from("data: {}\n\n".repeat(5000)));
+        response.writeHead(200, { "content-type": "text/event-stream", "content-encoding": "gzip" });
+        response.write(body.subarray(0, body.length >> 1), () => setTimeout(() => response.socket![drop](), 20));
+      });
+    });
+    await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
+    t.after(() => provider.close());
+    const broker = await startBroker({ upstream: `http://127.0.0.1:${(provider.address() as AddressInfo).port}`, allow: ["/v1/"], secret: async () => "real" });
+    t.after(() => broker.close());
+    const outcome = await new Promise<string>((resolve) => {
+      const request = http.request(`${broker.url}/v1/messages`, { method: "POST", headers: { "x-api-key": broker.standIn } }, (response) => {
+        assert.equal(response.statusCode, 200);
+        response.resume();
+        response.on("end", () => resolve("ended"));
+        response.on("aborted", () => resolve("broken"));
+        response.on("error", () => resolve("broken"));
+      });
+      request.on("error", () => resolve("broken"));
+      request.end("{}");
+      setTimeout(() => resolve("hung"), 3_000);
+    });
+    assert.equal(outcome, "broken", `upstream ${drop}`);
+  }
+});
+
+test("an upstream that fails before replying gives the agent a 502", async (t) => {
+  const closed = http.createServer();
+  await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
+  const port = (closed.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => closed.close(() => resolve()));
+  const broker = await startBroker({ upstream: `http://127.0.0.1:${port}`, allow: ["/v1/"], secret: async () => "real" });
+  t.after(() => broker.close());
+  const response = await fetch(`${broker.url}/v1/messages`, { method: "POST", headers: { "x-api-key": broker.standIn }, body: "{}" });
+  assert.equal(response.status, 502);
 });
 
 test("an HTTP/2 stream is brokered too, trailers and all", async (t) => {
