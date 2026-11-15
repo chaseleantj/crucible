@@ -23,7 +23,7 @@ const TOP_LEVEL_KEYS = new Set(["name", "series", "arms", "source", "task", "pro
 const ARM_KEYS = new Set(["label", "candidate", "producer", "environment", "reuse", "task", "inputs"]);
 const DEFAULT_RUNTIME: RuntimeConfig = { concurrency: 2, cpus: 2, memoryMb: 4096 };
 /** What a judge block may set; the producer block adds the overrides an arm can also carry. */
-const JUDGE_KEYS = new Set(["agent", "model", "effort", "timeout", "rubric"]);
+const JUDGE_KEYS = new Set(["agent", "model", "effort", "timeout", "rubric", "references"]);
 const OVERRIDE_KEYS = new Set(["agent", "model", "effort", "settings", "env", "setup", "mcpServers"]);
 const PRODUCER_KEYS = new Set(["timeout", ...OVERRIDE_KEYS]);
 /** PATH is the one scrubbed variable an arm may extend: a tool has to be findable. */
@@ -200,6 +200,7 @@ function parseJudge(value: unknown, baseDir: string): JudgeConfig | null {
   return {
     ...parseProducer(judge, "judge", baseDir, DEFAULT_JUDGE_TIMEOUT, JUDGE_KEYS),
     rubric: resolvePath(requireString(judge.rubric, "judge.rubric"), baseDir),
+    ...(judge.references === undefined ? {} : { references: resolvePath(requireString(judge.references, "judge.references"), baseDir) }),
   };
 }
 

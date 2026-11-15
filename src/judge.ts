@@ -57,6 +57,7 @@ export async function judgeRun(run: ResolvedRun): Promise<void> {
   }
   const rubric = await readFile(join(run.runDir, "rubric.md"), "utf8");
   await writePrivateFile(join(judgeDir, ".context", "rubric.md"), rubric);
+  if (judgeConfig.references) await copyTree(join(run.runDir, "references"), join(judgeDir, ".context", "references"));
 
   // Blinding is procedural. Files that merely echo the frozen skill folder path
   // are dropped from the judge copy; anything that still names a candidate is
@@ -218,6 +219,7 @@ export function judgePrompt(
     run.config.task,
     "",
     `Read the rubric at ${join(judgeDir, ".context", "rubric.md")}.`,
+    ...(run.config.judge?.references ? [`The reference material the rubric refers to is at ${join(judgeDir, ".context", "references")}. No output has seen it.`] : []),
     BROWSER_MEMORY_GUIDANCE,
     `The original input every output started from is at ${join(judgeDir, "input", "source")}. Use it to verify changes and factual claims; it is not another competing output.`,
     ...letters.map((letter) => `Output ${letter} is at ${join(judgeDir, "input", letter)}.`),

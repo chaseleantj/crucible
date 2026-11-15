@@ -31,3 +31,11 @@ test("the judge guesses a reference without assuming which experimental factors 
   const armOf = Object.fromEntries(letters.map((letter, index) => [letter, labels[index]!]));
   assert.deepEqual(revealVerdict(verdict, armOf, labels).referenceGuess, { arm: null, confidence: 0, correct: null });
 });
+
+test("the judge is pointed at reference material only when the experiment gives some", () => {
+  const arms = [{ label: "baseline" }, { label: "variant" }];
+  const without = judgePrompt({ config: { task: "Improve the page", arms, judge: { rubric: "/r.md" } } } as ResolvedRun, "/tmp/judge", ["A", "B"]);
+  const withRefs = judgePrompt({ config: { task: "Improve the page", arms, judge: { rubric: "/r.md", references: "/refs" } } } as ResolvedRun, "/tmp/judge", ["A", "B"]);
+  assert.doesNotMatch(without, /reference material/);
+  assert.match(withRefs, /reference material the rubric refers to is at \/tmp\/judge\/\.context\/references\. No output has seen it\./);
+});

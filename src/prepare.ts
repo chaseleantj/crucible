@@ -10,6 +10,7 @@ import {
   assertFile,
   buildManifest,
   copySelectedSource,
+  copyTree,
   isTreeNoise,
   listSkillDirectories,
   removeTree,
@@ -279,6 +280,7 @@ async function writeRunRecords(
   await writeJson(join(runDir, "resolved-config.json"), config);
   await writeJson(join(runDir, "assignment.json"), assignment);
   if (config.judge) await writePrivateFile(join(runDir, "rubric.md"), await readFile(config.judge.rubric, "utf8"));
+  if (config.judge?.references) await copyTree(config.judge.references, join(runDir, "references"));
   await writeJson(join(runDir, "run.json"), { runId, tempDir });
 }
 

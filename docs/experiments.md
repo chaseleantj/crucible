@@ -63,6 +63,7 @@ judge:                         # `judge: none` instead of this block runs the ar
   effort: high
   timeout: 30m
   rubric: ./rubric.md
+  references: ./references   # optional folder only the judge sees, such as reference pictures
 
 archive: true # copy the finished run into the archive; --no-archive skips it for one run
 cleanup: manual # manual or automatic
@@ -76,7 +77,7 @@ cleanup: manual # manual or automatic
 
 ### Per-arm prompts and information
 
-The shared `task` is the default producer prompt and the neutral question given to the judge. An arm can override `task` to test a different prompt. The judge receives the shared question and rubric, not the individual arm prompts; the result records those prompts after identities are revealed.
+The shared `task` is the default producer prompt and the neutral question given to the judge. `judge.references` names a folder the rubric can point to, such as pictures of what a score of 8 looks like; it is frozen with the rubric when the run is prepared and copied to the judge alone. An arm can override `task` to test a different prompt. The judge receives the shared question and rubric, not the individual arm prompts; the result records those prompts after identities are revealed.
 
 `inputs` maps a name to a file or directory, with source paths resolved relative to the experiment file. Preparation freezes each entry into that arm's context. Agents see only the chosen name under `/workspace/.context/inputs/`, never the host source path in their launch prompt.
 

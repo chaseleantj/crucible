@@ -97,6 +97,8 @@ export interface SubagentsConfig {
 
 export interface JudgeConfig extends ProducerConfig {
   rubric: string;
+  /** A folder of material the rubric points to, such as reference pictures. Only the judge sees it. */
+  references?: string;
 }
 
 export interface RuntimeConfig {
