@@ -12,7 +12,7 @@ import { judgeRun } from "./judge.js";
 import { RUNNER_ROOT, pathsConfig } from "./paths.js";
 import { chromiumProblem } from "./playwright.js";
 import { prepareRun } from "./prepare.js";
-import { formatBytes, pruneCandidates, pruneRun } from "./prune.js";
+import { AUTO_PRUNE_MIN_AGE_DAYS, formatBytes, pruneCandidates, pruneOldArchivedRuns, pruneRun } from "./prune.js";
 import { reportRun, cleanRun } from "./report.js";
 import { isRunId, listRuns, loadRun, loadRunLocation } from "./run.js";
 import { agentChecks, startRun, stopRun } from "./runner.js";
@@ -105,7 +105,10 @@ async function main(args: string[]): Promise<void> {
     stdout.write(`Report: ${await reportRun(run)}\n`);
     // Archiving copies the producer workspaces, so it has to happen before an
     // automatic cleanup removes them.
-    if (archive && run.config.archive) stdout.write(`Archive: ${await archiveRun(run)}\n`);
+    if (archive && run.config.archive) {
+      stdout.write(`Archive: ${await archiveRun(run)}\n`);
+      await pruneAfterArchive(run.runId);
+    }
     if (run.config.cleanup === "automatic") await cleanRun(run);
     return;
   }
@@ -280,6 +283,20 @@ async function configCommand(options: string[]): Promise<void> {
   };
   stdout.write(`Config file: ${loaded.file}${loaded.exists ? "" : " (not found; using defaults)"}\n\n`);
   stdout.write(`${table(["setting", "value", "source"], SETTINGS.map((key) => [key, value(key), loaded.sources[key]!]))}\n`);
+}
+
+/**
+ * Frees the disk space of old archived runs once this run is safely archived.
+ * The run's own result is already saved, so a failure here is reported and
+ * does not fail it.
+ */
+async function pruneAfterArchive(runId: string): Promise<void> {
+  try {
+    const { count, bytes } = await pruneOldArchivedRuns(runId);
+    if (count > 0) stdout.write(`Pruned ${count} archived ${count === 1 ? "run" : "runs"} older than ${AUTO_PRUNE_MIN_AGE_DAYS} days, ${formatBytes(bytes)} freed.\n`);
+  } catch (error) {
+    process.stderr.write(`crucible: pruning old runs failed: ${errorMessage(error)}\n`);
+  }
 }
 
 /**

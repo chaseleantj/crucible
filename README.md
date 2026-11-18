@@ -107,7 +107,7 @@ crucible status <run-id> --watch
 crucible ui
 ```
 
-The example compares Claude Code at low and high effort. Change `producer.agent` or `judge.agent` to use Codex or Cursor; each selected provider needs a login. `run` prints the run ID early, then saves the report and archives the outputs when it finishes.
+The example compares Claude Code at low and high effort. Change `producer.agent` or `judge.agent` to use Codex or Cursor; each selected provider needs a login. `run` prints the run ID early, then saves the report and archives the outputs when it finishes. It then removes the run records of archived runs more than 7 days old.
 
 The agents reach their providers through the `crucible run` process, so closing its terminal stops them. Add `--detach` to run in the background instead: Crucible prints the run ID and a log path, and the run keeps going after the terminal or agent session closes.
 

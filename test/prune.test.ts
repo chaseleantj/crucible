@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { pathsConfig } from "../src/paths.js";
-import { pruneCandidates, pruneRun } from "../src/prune.js";
+import { pruneCandidates, pruneOldArchivedRuns, pruneRun } from "../src/prune.js";
 import type { PathsConfig, RunState } from "../src/types.js";
 import { tempDirectory } from "./support/files.js";
 
@@ -92,4 +92,31 @@ test("prune leaves a finished run alone while its judge is at work again", async
   view.judge = { state: "running", toolCalls: 0, pid: process.pid, startedAt: new Date().toISOString() };
   await writeFile(stateFile, JSON.stringify(view));
   assert.deepEqual(await pruneCandidates(undefined, paths), []);
+});
+
+test("a run prunes archived finished runs past the window and keeps the rest", async (t) => {
+  const paths = await roots(t);
+  await writeRun(paths, { runId: "ab-00000010", state: "reported", ageDays: 10, archived: true });
+  await writeRun(paths, { runId: "ab-00000011", state: "reported", ageDays: 2, archived: true });
+  await writeRun(paths, { runId: "ab-00000012", state: "reported", ageDays: 10 });
+  await writeRun(paths, { runId: "ab-00000013", state: "prepared", ageDays: 10, archived: true });
+  await writeRun(paths, { runId: "ab-00000014", state: "failed", ageDays: 10 });
+  await writeRun(paths, { runId: "ab-00000015", state: "reported", ageDays: 10, archived: true });
+
+  const pruned = await pruneOldArchivedRuns("ab-00000015", paths);
+  assert.equal(pruned.count, 1);
+  assert.ok(pruned.bytes >= 1024, `${pruned.bytes} bytes counted`);
+  assert.equal(existsSync(join(paths.runRoot, "ab-00000010")), false);
+  assert.equal(existsSync(join(paths.tempRoot, "ab-00000010")), false);
+  assert.ok(existsSync(join(paths.archiveRoot, "ab-00000010")), "the archive is never touched");
+  // Newer, unarchived, unfinished, and the run that is calling are all kept.
+  for (const runId of ["ab-00000011", "ab-00000012", "ab-00000013", "ab-00000014", "ab-00000015"]) {
+    assert.ok(existsSync(join(paths.runRoot, runId)), `${runId} kept`);
+  }
+});
+
+test("pruning after a run with nothing old reports nothing", async (t) => {
+  const paths = await roots(t);
+  await writeRun(paths, { runId: "ab-00000016", state: "reported", ageDays: 1, archived: true });
+  assert.deepEqual(await pruneOldArchivedRuns("ab-00000099", paths), { count: 0, bytes: 0 });
 });

@@ -46,6 +46,25 @@ export async function pruneCandidates(olderThanDays?: number, paths: PathsConfig
   return candidates;
 }
 
+/**
+ * How old a run must be before `crucible run` prunes it. A recent run can
+ * still be judged again, and judging needs its run record.
+ */
+export const AUTO_PRUNE_MIN_AGE_DAYS = 7;
+
+/**
+ * What `crucible run` sweeps up once it has archived: the archived finished
+ * runs older than the window, never the run that just finished. Returns what
+ * went.
+ */
+export async function pruneOldArchivedRuns(currentRunId: string, paths: PathsConfig = pathsConfig()): Promise<{ count: number; bytes: number }> {
+  const cutoff = Date.now() - AUTO_PRUNE_MIN_AGE_DAYS * DAY_MS;
+  const old = (await pruneCandidates(undefined, paths))
+    .filter((candidate) => candidate.runId !== currentRunId && Date.parse(candidate.createdAt) < cutoff);
+  for (const candidate of old) await pruneRun(candidate);
+  return { count: old.length, bytes: old.reduce((sum, candidate) => sum + candidate.bytes, 0) };
+}
+
 /** Remove one candidate whole: its temporary workspace first, then its run record. */
 export async function pruneRun(candidate: PruneCandidate): Promise<void> {
   await cleanRun(candidate);
