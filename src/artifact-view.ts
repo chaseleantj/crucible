@@ -6,7 +6,7 @@ export const ARTIFACT_VIEW_FLAG = "crucible-viewer";
 export const isMarkdown = (file: string): boolean => /\.(md|markdown)$/i.test(file);
 export const isViewableArtifact = (file: string): boolean => /\.(html?|svg|md|markdown)$/i.test(file);
 
-/** The same reading surface for runner captures and the dashboard's live viewer. */
+/** The page an SVG or Markdown output is shown on, by runner captures and by `crucible show`. */
 export async function artifactPage(file: string): Promise<string | null> {
   if (/\.svg$/i.test(file)) {
     const name = basename(file);

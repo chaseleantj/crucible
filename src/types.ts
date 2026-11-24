@@ -327,7 +327,7 @@ export interface AgentIdentity {
   setup?: string[];
 }
 
-/** What one arm varied, as the report and any dashboard read it. */
+/** What one arm varied, as the report and the CLI read it. */
 export interface ResultArm {
   label: string;
   /** Effective producer prompt, revealed with the result; absent on older results. */
@@ -341,7 +341,7 @@ export interface ResultArm {
   replaces: string | null;
 }
 
-/** What every sealed run records, judged or not — what the report, the archive, and any dashboard read. */
+/** What every sealed run records, judged or not — what the report, the archive, and the CLI read. */
 export interface ProducedResult {
   runId: string;
   name: string;

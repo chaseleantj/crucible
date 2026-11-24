@@ -68,6 +68,6 @@ Public network access remains available at the VM boundary; native review and sa
 
 The credential broker stays on the host. Agents receive stand-in tokens, and the broker substitutes your existing login only on the provider's API routes. Bedrock, Vertex, and a bare Cursor API key without a login are rejected because those authentication flows are not brokered; see [credential setup](../CREDENTIALS.md). Agents can spend model budget and send their assigned project data over the network.
 
-The judge receives anonymous outputs in shuffled order. Preparation checks for explicit candidate names and copied withheld inputs; output style can still reveal a treatment. Reports and the dashboard reveal the arm labels after judging.
+The judge receives anonymous outputs in shuffled order. Preparation checks for explicit candidate names and copied withheld inputs; output style can still reveal a treatment. Reports reveal the arm labels after judging.
 
 `sandbox: false` is no longer supported. Remove it when migrating an older experiment. Host `nodeModules` sharing is also rejected; use a Linux setup command such as `producer: {agent: claude, setup: npm ci}` with a frozen package manifest and lockfile. Old reports and archives remain readable.

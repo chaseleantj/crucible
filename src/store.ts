@@ -1,28 +1,20 @@
 // The A/B tests on disk, read from two places. The archive holds results:
 // `crucible archive` writes a result.json per run, the verdict with the arms
-// revealed, and this groups those into the questions they answer, so repeated
-// runs of one question are one question with several samples. The run records
-// say what is happening right now: a run still producing or judging, and one
-// that finished without ever being archived.
+// revealed. The run records say what is happening right now: a run still
+// producing or judging, and one that finished without ever being archived.
+// The CLI lists, finds, and deletes runs through here.
 //
-// Everything here is synchronous: a dashboard reads a snapshot per request and
-// nothing else waits on it.
+// Everything here is synchronous: a command reads one snapshot.
 import { chmodSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { entryIssues, isArchiveEntryName, previewIssues, resultIssues } from "./check.js";
 import { UserError } from "./errors.js";
-import { agentActive, agentHealth, elapsedMs, runActive, type AgentHealth } from "./health.js";
+import { agentActive, runActive } from "./health.js";
 import { agentScratch, pathsConfig } from "./paths.js";
-import { experimentVisualPreviews } from "./previews.js";
-import { containedFile, firstParagraph, isDirectory, isFile, isWithin, listDirectFiles, listDirs, listFilesDeep, readJsonSync, readText } from "./scan-files.js";
-import type { ExperimentConfig, ProducerState, ProducerStatus, RunResult, RunState, RunView } from "./types.js";
-import { isJudged } from "./verdict.js";
+import { containedFile, isDirectory, isFile, isWithin, listDirectFiles, listDirs, listFilesDeep, readJsonSync, readText } from "./scan-files.js";
+import type { ExperimentConfig, RunResult, RunState, RunView } from "./types.js";
 import { isMarkdown, isViewableArtifact } from "./artifact-view.js";
 
-export { README_WORD_LIMIT, copiedRunIssues, entryIssues, previewIssues, resultIssues } from "./check.js";
-export { experimentVisualPreviews, visualPreview, type VisualPreview } from "./previews.js";
-export { dashboardKey, dashboardLoginUrl } from "./ui-key.js";
-export { isJudged } from "./verdict.js";
 
 export interface StoreRoots {
   /** Where `crucible archive` writes entries. */
@@ -44,9 +36,6 @@ export interface ArchivedExperiment {
   /** The entry's folder name. */
   name: string;
   path: string;
-  /** README.md, when there is one. */
-  doc: string | null;
-  blurb: string | null;
   /** The folder's modification time, ISO; "" when it cannot be read. */
   archivedAt: string;
   /** report.html, else a hand-written REPORT.md or report.md. */
@@ -54,8 +43,6 @@ export interface ArchivedExperiment {
   /** Null for a legacy, missing, or untrustworthy result.json; `issues` says why. */
   result: RunResult | null;
   issues: string[];
-  /** Arm label to its preview image, one slot per arm whether or not it was captured. */
-  preview: Record<string, string | null>;
   /** Arm label to the file that best stands for its output. */
   outputs: Record<string, string | null>;
   /**
@@ -63,47 +50,6 @@ export interface ArchivedExperiment {
    * any depth: the page `outputs` names first, then the rest by path.
    */
   pages: Record<string, string[]>;
-  /** The first arm's preview that exists. */
-  cover: string | null;
-}
-
-export interface Question {
-  /**
-   * Names the question in links (#/q/<key>/<runId>): its series, or its only
-   * run's ID. When two questions claim one key, each run question appends
-   * @<its entry's folder name>; a series keeps its own.
-   */
-  key: string;
-  title: string;
-  series: string | null;
-  arms: string[];
-  /** The newest run's reportedAt. */
-  latest: string;
-  /** Newest first. */
-  runs: Array<ArchivedExperiment & { result: RunResult }>;
-  /** Judged wins per arm, plus "tie". */
-  tally: Record<string, number>;
-  meanTotals: Record<string, number | null>;
-  /** Null when no run was judged. */
-  winner: string | null;
-  /**
-   * The winner is an arm that won no more than half the judged runs, so it
-   * leads without the runs agreeing, as when two runs each pick a different
-   * arm and the higher mean total decides. Never true for a tie or no winner.
-   */
-  split: boolean;
-}
-
-export interface AgentProgress {
-  state: ProducerState;
-  elapsedMs: number | null;
-  toolCalls: number;
-  lastActivityAt: string | null;
-  timedOut: boolean;
-  error: string | null;
-  /** Only while running; a missing process reads as stalled. */
-  health: Exclude<AgentHealth, "process missing"> | null;
-  remainingMs: number | null;
 }
 
 export interface LiveRun {
@@ -117,9 +63,6 @@ export interface LiveRun {
   phase: string;
   startedAt: string;
   updatedAt: string;
-  /** In producer order, with the arm kept hidden. */
-  producers: AgentProgress[];
-  judge: AgentProgress | null;
 }
 
 export interface LiveRuns {
@@ -129,10 +72,9 @@ export interface LiveRuns {
 
 export interface ExperimentsScan {
   root: string;
-  /** The archive README's first paragraph. */
-  blurb: string | null;
   live: LiveRuns;
-  questions: Question[];
+  /** Every archived run with a result, newest report first. */
+  results: Array<ArchivedExperiment & { result: RunResult }>;
   /** Entries with no trustworthy result.json, newest folder first. */
   reportsOnly: ArchivedExperiment[];
 }
@@ -160,9 +102,8 @@ export function scanExperiments({ archiveRoot, runsRoot }: StoreRoots): Experime
   const readable = tests.filter((test): test is ArchivedExperiment & { result: RunResult } => test.result !== null);
   return {
     root,
-    blurb: firstParagraph(readText(join(root, "README.md")) ?? "") || null,
     live: scanRuns(runsRoot, new Set(readable.map((test) => test.result.runId))),
-    questions: groupQuestions(readable),
+    results: readable.sort((a, b) => b.result.reportedAt.localeCompare(a.result.reportedAt)),
     // Archived by hand, before result.json existed, or with a result this
     // reader cannot trust: a README to open and nothing to compare.
     reportsOnly: tests.filter((test) => test.result === null).sort((a, b) => b.archivedAt.localeCompare(a.archivedAt)),
@@ -171,8 +112,6 @@ export function scanExperiments({ archiveRoot, runsRoot }: StoreRoots): Experime
 
 /** One archived run, read from its folder: the verdict, the arms' captures, and their outputs. */
 export function readArchive(dir: string, name = basename(dir)): ArchivedExperiment {
-  const readmePath = join(dir, "README.md");
-  const readme = readText(readmePath);
   const raw = readText(join(dir, "result.json"));
   let result: RunResult | null = null;
   const issues: string[] = [];
@@ -188,22 +127,16 @@ export function readArchive(dir: string, name = basename(dir)): ArchivedExperime
     }
   }
   if (result) issues.push(...previewIssues(dir, result));
-  const visual = experimentVisualPreviews(dir, result);
-  const preview = Object.fromEntries(Object.entries(visual).map(([label, item]) => [label, item.path]));
   const outputs = archivedOutputs(dir, result);
   return {
     name,
     path: dir,
-    doc: readme === null ? null : readmePath,
-    blurb: firstParagraph(readme ?? "") || null,
     archivedAt: mtime(dir),
     report: existing(dir, "report.html") ?? existing(dir, "REPORT.md") ?? existing(dir, "report.md"),
     result,
     issues,
-    preview,
     outputs,
     pages: Object.fromEntries(Object.entries(outputs).map(([label, output]) => [label, artifactPages(join(dir, "outputs", label), output)])),
-    cover: Object.values(preview).find(Boolean) ?? null,
   };
 }
 
@@ -245,87 +178,6 @@ export function artifactPages(folder: string, output: string | null): string[] {
   const pages = listFilesDeep(folder).filter((file) => isViewableArtifact(file) && containedFile(folder, file));
   const first = output ? relative(folder, output) : null;
   return first && pages.includes(first) ? [first, ...pages.filter((page) => page !== first)] : pages;
-}
-
-/**
- * One question per series, and one per run that belongs to no series, newest
- * first. The arms and the title come from the newest run: a series is one
- * question, so its arms are named the same way throughout.
- */
-function groupQuestions(readable: Array<ArchivedExperiment & { result: RunResult }>): Question[] {
-  const bySeries = new Map<string, Array<ArchivedExperiment & { result: RunResult }>>();
-  for (const test of readable) {
-    const group = test.result.series ?? test.path;
-    bySeries.set(group, [...(bySeries.get(group) ?? []), test]);
-  }
-  const groups = [...bySeries.values()];
-  const claimed = (runs: Array<{ result: RunResult }>) => runs[0]!.result.series ?? runs[0]!.result.runId;
-  const claims = new Map<string, number>();
-  for (const runs of groups) claims.set(claimed(runs), (claims.get(claimed(runs)) ?? 0) + 1);
-  return groups.map((runs) => {
-    const key = claimed(runs);
-    const shared = runs[0]!.result.series === null && claims.get(key)! > 1;
-    return describeQuestion(runs, shared ? `${key}@${runs[0]!.name}` : key);
-  }).sort((a, b) => b.latest.localeCompare(a.latest));
-}
-
-function describeQuestion(runs: Array<ArchivedExperiment & { result: RunResult }>, key: string): Question {
-  const sorted = runs.sort((a, b) => b.result.reportedAt.localeCompare(a.result.reportedAt));
-  const newest = sorted[0]!.result;
-  // Only a judged run has a verdict to count; a run produced without a judge
-  // still belongs to its question and simply casts no vote.
-  const judged = sorted.filter((test) => isJudged(test.result));
-  // The newest run's arms, in its order, plus any arm an older run's winner
-  // names, so a renamed arm does not lose the runs it won, and the arm of
-  // each older one-arm run, which names no winner but still has a score.
-  const solo = judged.flatMap((test) => test.result.arms.length === 1 ? [test.result.arms[0]!.label] : []);
-  const arms = [...new Set([...newest.arms.map((arm) => arm.label), ...judged.map((test) => winnerOf(test.result)), ...solo])]
-    .filter((label) => label !== "tie" && label !== "");
-  const tally = Object.fromEntries([...arms, "tie"].map((label) => [label, judged.filter((test) => winnerOf(test.result) === label).length]));
-  const meanTotals = Object.fromEntries(arms.map((label) => [label, meanTotal(judged, label)]));
-  // Runs that compared arms at all: a one-arm run is scored, not won.
-  const contested = Object.values(tally).reduce((sum, count) => sum + count, 0);
-  const winner = judged.length === 0 ? null : seriesWinner(tally, meanTotals, contested);
-  return {
-    key,
-    title: newest.name,
-    series: newest.series,
-    arms,
-    latest: newest.reportedAt,
-    runs: sorted,
-    tally,
-    meanTotals,
-    winner,
-    split: winner !== null && winner !== "tie" && contested > 0 && tally[winner]! * 2 <= judged.length,
-  };
-}
-
-/** The arm a judged run picked over the others; a run of one arm beat nobody. */
-const winnerOf = (result: RunResult) => isJudged(result) && result.arms.length > 1 ? result.winner : "";
-
-/** Averaged over the runs that scored this arm; null for an arm none of them did. */
-function meanTotal(runs: Array<{ result: RunResult }>, label: string): number | null {
-  const totals = runs.map(({ result }) => isJudged(result) ? result.totals[label] : undefined)
-    .filter((value): value is number => typeof value === "number");
-  if (totals.length === 0) return null;
-  return Number((totals.reduce((sum, value) => sum + value, 0) / totals.length).toFixed(2));
-}
-
-/**
- * Most wins takes it. An even tally falls to the higher mean total, and stays
- * a tie when that is even too, or when no arm won a single run, which is what
- * a question of nothing but ties is. A question with no contested run, only
- * runs of one arm each, goes to the higher mean total alone.
- */
-function seriesWinner(tally: Record<string, number>, meanTotals: Record<string, number | null>, contested: number): string {
-  const arms = Object.keys(meanTotals);
-  const most = Math.max(...arms.map((label) => tally[label]!));
-  const leaders = contested === 0 ? arms : arms.filter((label) => tally[label] === most);
-  if (leaders.length === 1) return leaders[0]!;
-  if (contested > 0 && most === 0) return "tie";
-  const best = Math.max(...leaders.map((label) => meanTotals[label] ?? 0));
-  const ahead = leaders.filter((label) => (meanTotals[label] ?? 0) === best);
-  return ahead.length === 1 ? ahead[0]! : "tie";
 }
 
 /**
@@ -372,30 +224,6 @@ function readRun(dir: string, runId: string): LiveRun | null {
     // their first available timestamp.
     startedAt: state.createdAt ?? state.updatedAt,
     updatedAt: state.updatedAt,
-    producers: Object.values(state.producers).map((producer) => describeAgent(producer, config.producer.timeoutMs)),
-    // The runner tracks the judge the same way once judging starts; older
-    // records have no row.
-    judge: state.judge && config.judge ? describeAgent(state.judge, config.judge.timeoutMs) : null,
-  };
-}
-
-/**
- * One agent's progress: a producer's, with the arm hidden because only the
- * report reveals the assignment, or the judge's.
- */
-function describeAgent(agent: ProducerStatus, budgetMs: number): AgentProgress {
-  const elapsed = agent.startedAt ? elapsedMs(agent) : null;
-  const running = agent.state === "running";
-  const health = running ? agentHealth(agent, budgetMs) : null;
-  return {
-    state: agent.state,
-    elapsedMs: elapsed,
-    toolCalls: agent.toolCalls,
-    lastActivityAt: agent.lastActivityAt ?? null,
-    timedOut: agent.timedOut ?? false,
-    error: agent.error ?? null,
-    health: health === "process missing" ? "stalled" : health,
-    remainingMs: running && elapsed !== null ? Math.max(0, budgetMs - elapsed) : null,
   };
 }
 
@@ -462,7 +290,7 @@ function readForDelete(given: StoreRoots): DeletableStore {
   const archiveRoot = resolve(given.archiveRoot);
   const runsRoot = resolve(given.runsRoot);
   const scan = scanExperiments({ archiveRoot, runsRoot });
-  const archives = [...scan.questions.flatMap((question) => question.runs), ...scan.reportsOnly];
+  const archives = [...scan.results, ...scan.reportsOnly];
   const all = scanRuns(runsRoot);
   const records = [...all.inFlight, ...all.unfinished];
   const allowed = new Set([...archives.map((archive) => archive.path), ...records.filter((run) => run.deletable).map((run) => run.path)]);

@@ -6,7 +6,8 @@ import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { copyTree } from "../src/files.js";
-import { DeleteError, checkArchive, copiedRunIssues, deleteEach, deleteEntries, entryIssues, readArchive, resultIssues, scanExperiments, storeRoots } from "../src/store.js";
+import { copiedRunIssues, entryIssues, resultIssues } from "../src/check.js";
+import { DeleteError, checkArchive, deleteEach, deleteEntries, readArchive, scanExperiments, storeRoots } from "../src/store.js";
 import { renderStatus, statusJson } from "../src/status.js";
 import type { ResolvedRun } from "../src/types.js";
 
@@ -72,52 +73,13 @@ async function fixture(t: test.TestContext) {
   return { base, archiveRoot, runsRoot };
 }
 
-test("a series whose judged runs pick different winners is split; the higher mean still leads", async (t) => {
-  const base = await tempDirectory(t, "crucible-store-");
-  const archiveRoot = join(base, "archive");
-  await archive(archiveRoot, "first", judged("ab-00000011", "split", "a", { a: 9, b: 6 }, "2026-01-01T00:00:00Z"));
-  await archive(archiveRoot, "second", judged("ab-00000012", "split", "b", { a: 7, b: 8 }, "2026-02-01T00:00:00Z"));
-  const [question] = scanExperiments({ archiveRoot, runsRoot: join(base, "runs") }).questions;
-  assert.deepEqual(question!.tally, { a: 1, b: 1, tie: 0 });
-  assert.equal(question!.winner, "a");
-  assert.equal(question!.split, true);
-});
-
-test("a series of one-arm runs counts no wins and goes to the higher mean total", async (t) => {
-  const base = await tempDirectory(t, "crucible-store-");
-  const archiveRoot = join(base, "archive");
-  const solo = (runId: string, label: string, total: number, at: string) => ({ ...judged(runId, "solo", label, { [label]: total }, at), margin: null, referenceGuess: null });
-  await archive(archiveRoot, "claude", solo("ab-00000021", "claude", 8.9, "2026-01-01T00:00:00Z"));
-  await archive(archiveRoot, "codex", solo("ab-00000022", "codex", 9.4, "2026-02-01T00:00:00Z"));
-  await archive(archiveRoot, "cursor", solo("ab-00000023", "cursor", 9.1, "2026-03-01T00:00:00Z"));
-  const [question] = scanExperiments({ archiveRoot, runsRoot: join(base, "runs") }).questions;
-  assert.deepEqual(question!.arms, ["cursor", "codex", "claude"], "every run's arm stays in the question, newest first");
-  assert.deepEqual(question!.tally, { cursor: 0, codex: 0, claude: 0, tie: 0 });
-  assert.equal(question!.winner, "codex");
-  assert.equal(question!.split, false);
-  await archive(archiveRoot, "codex-again", solo("ab-00000024", "codex", 8.9, "2026-04-01T00:00:00Z"));
-  await archive(archiveRoot, "cursor-again", solo("ab-00000025", "cursor", 9.2, "2026-05-01T00:00:00Z"));
-  const [even] = scanExperiments({ archiveRoot, runsRoot: join(base, "runs") }).questions;
-  assert.equal(even!.winner, "tie", "an even mean total is a tie");
-});
-
-test("scanExperiments groups archived runs into questions and splits live runs", async (t) => {
+test("scanExperiments lists archived results newest first and splits live runs", async (t) => {
   const { archiveRoot, runsRoot } = await fixture(t);
   const scan = scanExperiments({ archiveRoot, runsRoot });
   assert.equal(scan.root, archiveRoot);
-  assert.equal(scan.blurb, "Every finished run.");
+  assert.deepEqual(scan.results.map((run) => run.name), ["unjudged", "third", "second", "first"]);
 
-  assert.deepEqual(scan.questions.map((question) => question.title), ["Question ab-00000004", "Question pages"]);
-  const pages = scan.questions[1]!;
-  assert.deepEqual(pages.runs.map((run) => run.name), ["third", "second", "first"]);
-  assert.deepEqual(pages.tally, { a: 2, b: 1, tie: 0 });
-  assert.deepEqual(pages.meanTotals, { a: 8, b: 6.67 });
-  assert.equal(pages.winner, "a");
-  assert.equal(pages.split, false, "two wins of three is a majority");
-  assert.equal(scan.questions[0]!.winner, null, "an unjudged question has no verdict");
-
-  const first = pages.runs[2]!;
-  assert.equal(first.cover, join(archiveRoot, "first", "outputs", "a", "preview.png"));
+  const first = scan.results[3]!;
   assert.equal(first.outputs.a, join(archiveRoot, "first", "outputs", "a", "index.html"));
   assert.equal(first.outputs.b, join(archiveRoot, "first", "outputs", "b", "answer.md"), "notes lose to any other document");
 
@@ -126,7 +88,6 @@ test("scanExperiments groups archived runs into questions and splits live runs",
 
   // The archived run's record is already a result; the rest are live.
   assert.deepEqual(scan.live.inFlight.map((run) => run.runId), ["ab-00000006"]);
-  assert.equal(scan.live.inFlight[0]!.producers[0]!.health, "working");
   assert.equal(scan.live.inFlight[0]!.deletable, false);
   assert.deepEqual(scan.live.unfinished.map((run) => [run.runId, run.phase]).sort(), [["ab-00000007", "failed"], ["ab-00000008", "failed"]]);
 });
@@ -138,7 +99,7 @@ test("folders in the archive root that start with an underscore are not entries"
   await writeFile(join(archiveRoot, "_experiments", "result.json"), JSON.stringify({ runId: "ab-00000002" }));
 
   const scan = scanExperiments({ archiveRoot, runsRoot });
-  assert.deepEqual(scan.questions.flatMap((question) => question.runs.map((run) => run.name)), ["first"]);
+  assert.deepEqual(scan.results.map((run) => run.name), ["first"]);
   assert.deepEqual(scan.reportsOnly, []);
   assert.deepEqual(checkArchive(archiveRoot), { entries: 1, problems: [] });
 });
@@ -326,7 +287,7 @@ test("a run is in flight only while an agent is really at work, and deletable ot
   assert.throws(() => deleteEntries(roots, [join(runsRoot, "ab-judging")]), (error: unknown) => error instanceof DeleteError && error.reason === "active");
 });
 
-test("queued workers stay protected while the CLI and dashboard show the agent has not started", async (t) => {
+test("queued workers stay protected while status shows the agent has not started", async (t) => {
   const base = await tempDirectory(t, "crucible-queued-");
   const roots = { archiveRoot: join(base, "archive"), runsRoot: join(base, "runs") };
   const oldActivity = new Date(Date.now() - 20 * 60_000).toISOString();
@@ -335,8 +296,6 @@ test("queued workers stay protected while the CLI and dashboard show the agent h
   });
   const run = scanExperiments(roots).live.inFlight[0]!;
   assert.equal(run.deletable, false);
-  assert.deepEqual({ health: run.producers[0]!.health, elapsed: run.producers[0]!.elapsedMs, remaining: run.producers[0]!.remainingMs },
-    { health: "preparing", elapsed: null, remaining: null });
   assert.throws(() => deleteEntries(roots, [dir]), (error: unknown) => error instanceof DeleteError && error.reason === "active");
 
   const resolved = { runDir: dir, runId: "ab-queued", config: { producer: { timeoutMs: 60_000 }, judge: null } } as ResolvedRun;
@@ -349,22 +308,12 @@ test("queued workers stay protected while the CLI and dashboard show the agent h
   await runRecord(roots.runsRoot, "ab-queued", "running", {
     state: "running", pid: process.pid, toolCalls: 0, startedAt: now, lastActivityAt: now,
   });
-  assert.equal(scanExperiments(roots).live.inFlight[0]!.producers[0]!.health, "working");
   assert.equal(JSON.parse(await statusJson(resolved)).producers.p1.state, "running");
 
   const dead = spawnSync("/usr/bin/true").pid;
   await runRecord(roots.runsRoot, "ab-queued", "running", { state: "running", pid: dead, toolCalls: 0 });
   assert.equal(scanExperiments(roots).live.unfinished[0]!.phase, "interrupted");
   assert.equal(JSON.parse(await statusJson(resolved)).producers.p1.state, "stalled (process missing)");
-});
-
-test("each question has a key of its own: its series or run ID, told apart only on collision", async (t) => {
-  const { archiveRoot, runsRoot } = await fixture(t);
-  const keys = () => scanExperiments({ archiveRoot, runsRoot }).questions.map((question) => question.key).sort();
-  assert.deepEqual(keys(), ["ab-00000004", "pages"]);
-  await archive(archiveRoot, "copy", { ...judged("ab-00000004", null, "a", { a: 1 }, "2026-04-01T00:00:00Z"), judged: false });
-  await archive(archiveRoot, "named-like-a-series", judged("pages", null, "a", { a: 2, b: 1 }, "2026-06-01T00:00:00Z"));
-  assert.deepEqual(keys(), ["ab-00000004@copy", "ab-00000004@unjudged", "pages", "pages@named-like-a-series"]);
 });
 
 test("a run whose experiment set judge: none is listed and can be deleted", async (t) => {
@@ -374,7 +323,6 @@ test("a run whose experiment set judge: none is listed and can be deleted", asyn
   const { live } = scanExperiments({ archiveRoot, runsRoot });
   const run = live.unfinished.find((item) => item.runId === "ab-0000000f");
   assert.ok(run, "an unjudged run is not hidden");
-  assert.equal(run.judge, null);
   assert.deepEqual(deleteEntries({ archiveRoot, runsRoot }, [dir]), [dir]);
 });
 

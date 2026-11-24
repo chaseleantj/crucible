@@ -24,7 +24,6 @@ import { boardJson, renderBoard, renderStatus, statusJson, watchBoard, watchStat
 import { checkArchive, deleteEach, scanExperiments, storeRoots, type LiveRun } from "./store.js";
 import { columns, done, either, fit, paint, printError, rule, short, suggest, table, tty, wrap } from "./term.js";
 import { AGENTS, type AgentName, type ResolvedRun, type ShotIndex } from "./types.js";
-import { uiCommand } from "./ui.js";
 import { SETTINGS, loadUserConfig } from "./user-config.js";
 import { openReport, renderResult, serveArm } from "./view.js";
 
@@ -317,17 +316,6 @@ const COMMANDS: Record<string, Command> = {
     summary: "Show the resolved settings and where each came from",
     action: configCommand,
   },
-  ui: {
-    group: "Set up",
-    args: "",
-    max: 0,
-    flags: { "--port": { about: "serve on this port, 8300 by default", value: "N" }, "--no-open": { about: "don't open a browser" } },
-    summary: "Serve the dashboard of runs and results",
-    action: async (_args, flags) => uiCommand([
-      ...(flags.has("--port") ? ["--port", flags.get("--port") as string] : []),
-      ...(flags.has("--no-open") ? ["--no-open"] : []),
-    ]),
-  },
   help: {
     group: "Set up",
     args: "[command]",
@@ -545,9 +533,8 @@ async function listCommand([filter]: string[], flags: Flags): Promise<void> {
   const keep = (run: LiveRun) => matches(run.runId, run.name, ...run.labels);
   const inFlight = scan.live.inFlight.filter(keep);
   const unfinished = scan.live.unfinished.filter(keep);
-  const results = scan.questions.flatMap((question) => question.runs)
-    .filter(({ name, result }) => matches(result.runId, result.name, result.series, name, ...result.arms.map((arm) => arm.label)))
-    .sort((a, b) => b.result.reportedAt.localeCompare(a.result.reportedAt));
+  const results = scan.results
+    .filter(({ name, result }) => matches(result.runId, result.name, result.series, name, ...result.arms.map((arm) => arm.label)));
   // A pipe gets every result: an agent reading it must not miss a run.
   const shown = flags.has("--all") || needle || !tty() ? results : results.slice(0, NEWEST);
   if (needle && inFlight.length + unfinished.length + results.length === 0) {

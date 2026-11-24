@@ -5,11 +5,9 @@
   </picture>
 </h1>
 
-Crucible lets your coding agent run blinded A/B tests on your own tasks. Ask it to compare skills, models, prompts, or reference inputs across Claude Code, Codex, and Cursor Agent. It sets up the experiment, monitors the runs, and reports the results; you inspect the outputs side by side with scores, time, and token usage.
+Crucible lets your coding agent run blinded A/B tests on your own tasks. Ask it to compare skills, models, prompts, or reference inputs across Claude Code, Codex, and Cursor Agent. It sets up the experiment, monitors the runs, and reports the results; you read the verdict in the terminal and open each output yourself, with scores, time, and token usage.
 
 Each variation, called an **arm**, works on a separate copy of your project. An independent judge scores anonymous outputs against your rubric before Crucible reveals which arm made each one. You can also skip the judge and inspect the results yourself.
-
-![The full Crucible comparison of two pelican-on-a-bicycle SVGs, including both images, scores, judge reasoning, and time and token usage](docs/dashboard.png)
 
 ## Ask your agent
 
@@ -21,7 +19,7 @@ Give your agent the [Crucible skill](skills/crucible/SKILL.md), then describe wh
 
 > Test this task with and without the reference picture. Repeat each condition three times.
 
-Your agent writes the experiment and scoring rubric, runs Crucible, checks progress and failures, and brings back the report. The agents being tested receive separate copies of the project and assigned context. A separate judge scores the outputs without seeing their arm labels. You can ask your agent to open the dashboard at any point to inspect the work yourself.
+Your agent writes the experiment and scoring rubric, runs Crucible, checks progress and failures, and brings back the report. The agents being tested receive separate copies of the project and assigned context. A separate judge scores the outputs without seeing their arm labels. You can follow the runs yourself at any point with `crucible status --watch`.
 
 For a first run, ask it to use `examples/first-test/experiment.yaml`. It compares a pelican-on-a-bicycle SVG from Sonnet at low and high effort and Opus at low effort. One run is only one sample; ask for repeated runs when the decision matters.
 
@@ -33,7 +31,7 @@ For a first run, ask it to use `examples/first-test/experiment.yaml`. It compare
 - Clean environments against your usual skills and subagents.
 - Tool setups, including hooks, MCP servers, and setup commands.
 
-Tests can produce Markdown, SVGs, web pages, slide decks, or interactive 3D scenes. The local dashboard shows saved captures and lets you open portable outputs live. Every run saves a report and per-arm time and native token counts; these are not normalized billing estimates.
+Tests can produce Markdown, SVGs, web pages, slide decks, or interactive 3D scenes. Each report shows the captures side by side, and `crucible show` opens any arm's output live. Every run saves a report and per-arm time and native token counts; these are not normalized billing estimates.
 
 ## Requirements
 
@@ -56,7 +54,7 @@ npm ci
 brew install container   # if Apple Container is not installed yet
 container system start
 npm run setup:runtime    # install pinned Harbor and build the Linux agent image
-npm run setup:browsers   # host Chromium for unjudged captures and dashboard tests
+npm run setup:browsers   # host Chromium for unjudged captures
 npm run build
 npm link                 # puts `crucible` on your PATH
 crucible doctor          # check runtime prerequisites and provider logins
