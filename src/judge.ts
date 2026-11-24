@@ -17,7 +17,7 @@ import type { ServedOutput } from "./serve.js";
 import { keepAwake, openAgentSession } from "./runner.js";
 import { prepareRuntimeDirectories } from "./adapters.js";
 import { publishShots, shotsPrompt } from "./shots.js";
-import { appendRunEvent, readRunState, resetJudge, setRunState, trackAgent, updateJudge } from "./state.js";
+import { appendRunEvent, readRunState, recordRunner, resetJudge, setRunState, trackAgent, updateJudge } from "./state.js";
 import type { ForbiddenMaterial, JudgeConfig, JudgeOutput, ResolvedRun } from "./types.js";
 import { judgeLetters, parseVerdict } from "./verdict.js";
 
@@ -36,6 +36,9 @@ export async function judgeRun(run: ResolvedRun): Promise<void> {
     throw new UserError(`Run must have complete outputs before judging; current state is ${state.state}`);
   }
 
+  // Names this process as the run's driver, so `crucible status` keeps
+  // following the run while the judge's guest is still being prepared.
+  await recordRunner(run.runDir);
   await keepAwake();
   const producerIds = Object.keys(run.assignment.arms);
   if (producerIds.length !== run.config.arms.length) throw new UserError(`Judging needs one output per arm; the run has ${producerIds.length} for ${run.config.arms.length} arms`);

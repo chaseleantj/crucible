@@ -214,30 +214,34 @@ export function readArchive(dir: string, name = basename(dir)): ArchivedExperime
 function archivedOutputs(dir: string, result: RunResult | null): Record<string, string | null> {
   const root = join(dir, "outputs");
   const labels = [...new Set([...(result?.arms.map((arm) => arm.label) ?? []), ...listDirs(root)])];
-  return Object.fromEntries(labels.map((label) => {
-    const folder = join(root, label);
-    const files = listDirectFiles(folder);
-    const captures = result?.shots?.arms?.[label] as unknown;
-    // An artifact may carry the fragment of the slide it shows.
-    const captured = Array.isArray(captures)
-      ? captures.map((shot: { artifact?: unknown; page?: unknown } | null) => shot?.artifact ?? shot?.page)
-        .filter((file): file is string => typeof file === "string").map((file) => file.split(/[?#]/)[0]!)
-      : [];
-    const html = files.filter((file) => /\.html?$/i.test(file));
-    const svg = files.filter((file) => /\.svg$/i.test(file));
-    const markdown = files.filter(isMarkdown);
-    // Drafts and notes often accompany the deliverable; prefer them only when
-    // the archive has no other document.
-    const aside = (file: string) => Number(/^(draft|notes|readme)\.md$/i.test(file));
-    markdown.sort((a, b) => aside(a) - aside(b));
-    const candidates = [...captured.filter(isViewableArtifact), ...html.filter((file) => /^index\.html?$/i.test(file)), ...html, ...svg, ...markdown];
-    const output = candidates.map((file) => containedFile(dir, relative(dir, join(folder, file)))).find(Boolean) ?? null;
-    return [label, output];
-  }));
+  return Object.fromEntries(labels.map((label) => [label, armOutput(join(root, label), result?.shots?.arms?.[label])]));
+}
+
+/**
+ * The file in one arm's output folder that best stands for it, as an absolute
+ * path: a page its captures name, else an index.html, another HTML page, an
+ * SVG, then prose. `captures` is the arm's entry in the shot index.
+ */
+export function armOutput(folder: string, captures: unknown): string | null {
+  const files = listDirectFiles(folder);
+  // An artifact may carry the fragment of the slide it shows.
+  const captured = Array.isArray(captures)
+    ? captures.map((shot: { artifact?: unknown; page?: unknown } | null) => shot?.artifact ?? shot?.page)
+      .filter((file): file is string => typeof file === "string").map((file) => file.split(/[?#]/)[0]!)
+    : [];
+  const html = files.filter((file) => /\.html?$/i.test(file));
+  const svg = files.filter((file) => /\.svg$/i.test(file));
+  const markdown = files.filter(isMarkdown);
+  // Drafts and notes often accompany the deliverable; prefer them only when
+  // the folder has no other document.
+  const aside = (file: string) => Number(/^(draft|notes|readme)\.md$/i.test(file));
+  markdown.sort((a, b) => aside(a) - aside(b));
+  const candidates = [...captured.filter(isViewableArtifact), ...html.filter((file) => /^index\.html?$/i.test(file)), ...html, ...svg, ...markdown];
+  return candidates.map((file) => containedFile(folder, file)).find(Boolean) ?? null;
 }
 
 /** The pages in one arm's output folder that really are in it, its chosen output first. */
-function artifactPages(folder: string, output: string | null): string[] {
+export function artifactPages(folder: string, output: string | null): string[] {
   const pages = listFilesDeep(folder).filter((file) => isViewableArtifact(file) && containedFile(folder, file));
   const first = output ? relative(folder, output) : null;
   return first && pages.includes(first) ? [first, ...pages.filter((page) => page !== first)] : pages;

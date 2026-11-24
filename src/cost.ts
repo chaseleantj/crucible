@@ -31,7 +31,8 @@ export function describeTokens(tokens: TokenCounts): string {
   return `${compact(tokens.input)} in, ${compact(tokens.output)} out, ${compact(tokens.cacheRead)} cache read, ${compact(tokens.cacheWrite)} cache write`;
 }
 
-function compact(value: number): string {
+/** 364, 110k, 15.2M. */
+export function compact(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 1_000) return `${Math.round(value / 1_000)}k`;
   return String(value);

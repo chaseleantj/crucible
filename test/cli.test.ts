@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { access, chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { tempDirectory } from "./support/files.js";
+import { judgedResult } from "./support/results.js";
 import { prepareFixture } from "./support/run.js";
 
 const CLI = fileURLToPath(new URL("../src/cli.js", import.meta.url));
@@ -83,5 +84,150 @@ test("--detach hands the command to a background process that writes to the run'
 
   const status = await crucible(["status", run.runId, "--detach"], env, root);
   assert.equal(status.code, 2);
-  assert.match(status.stderr, /Unknown option: --detach/);
+  assert.match(status.stderr, /crucible status has no option --detach\.\n  It takes --watch or --json\./);
+});
+
+test("a mistyped command, option or argument count exits 2 with a suggestion, and -h works anywhere", async (t) => {
+  const root = await tempDirectory(t, "crucible-cli-");
+  const typo = await crucible(["lst"], {}, root);
+  assert.equal(typo.code, 2);
+  assert.match(typo.stderr, /Unknown command lst\.\n  Did you mean crucible list\?/);
+
+  const option = await crucible(["prune", "--yse"], {}, root);
+  assert.equal(option.code, 2);
+  assert.match(option.stderr, /Did you mean --yes\?/);
+
+  const missing = await crucible(["stop"], {}, root);
+  assert.equal(missing.code, 2);
+  assert.match(missing.stderr, /crucible stop needs <run>\.\n  Usage: crucible stop <run>/);
+
+  const value = await crucible(["archive", "ab-00000001", "--to"], {}, root);
+  assert.equal(value.code, 2);
+  assert.match(value.stderr, /--to needs a dir/);
+
+  const page = await crucible(["show", "-h"], {}, root);
+  assert.equal(page.code, 0);
+  assert.match(page.stdout, /Usage\n  crucible show \[run\] \[arm\] \[page\]/);
+  assert.match((await crucible(["help"], {}, root)).stdout, /Watch and read results\n/);
+});
+
+test("runs are found by any unique start of their ID, in the run records and the archive", async (t) => {
+  const root = await tempDirectory(t, "crucible-cli-");
+  const env = { CRUCIBLE_CONFIG: "/dev/null", CRUCIBLE_ARCHIVE_ROOT: join(root, "archive"), CRUCIBLE_RUNS_ROOT: join(root, "runs") };
+  const archive = async (name: string, result: ReturnType<typeof judgedResult>) => {
+    await mkdir(join(root, "archive", name), { recursive: true });
+    await writeFile(join(root, "archive", name, "result.json"), JSON.stringify(result));
+    await writeFile(join(root, "archive", name, "report.html"), "<!doctype html>");
+  };
+  await archive("older", judgedResult({ runId: "ab-1c627201", name: "Older question", reportedAt: "2026-01-01T00:00:00Z" }));
+  await archive("newer", judgedResult({ runId: "ab-1c6299aa", name: "Newer question", reportedAt: "2026-02-01T00:00:00Z", totals: { a: 5, b: 7 }, warnings: ["One arm timed out."] }));
+
+  const ambiguous = await crucible(["result", "1c6"], env, root);
+  assert.equal(ambiguous.code, 2);
+  assert.match(ambiguous.stderr, /1c6 matches 2 runs\.\n  Give more of the ID: ab-1c627201 or ab-1c6299aa\./);
+
+  const one = await crucible(["result", "AB-1C627"], env, root);
+  assert.equal(one.code, 0, one.stderr);
+  assert.match(one.stdout, /^Older question\nab-1c627201 · 2026-01-01/);
+  assert.match(one.stdout, /a won by 2\.00/);
+  assert.match(one.stdout, /criterion +weight +a +b\nclarity +1 +8 +6\ntotal +8\.00 +6\.00/);
+
+  const newest = await crucible(["result"], env, root);
+  assert.match(newest.stdout, /^Newer question/);
+  assert.match(newest.stdout, /1 warning\n  - One arm timed out\./);
+  assert.equal(JSON.parse((await crucible(["result", "1c629", "--json"], env, root)).stdout).runId, "ab-1c6299aa");
+
+  const nowhere = await crucible(["result", "ffff"], env, root);
+  assert.equal(nowhere.code, 2);
+  assert.match(nowhere.stderr, /No run ffff\./);
+  const pruned = await crucible(["status", "1c627"], env, root);
+  assert.equal(pruned.code, 2);
+  assert.match(pruned.stderr, /ab-1c627201's run record was pruned/);
+
+  const listed = await crucible(["list", "newer"], env, root);
+  assert.match(listed.stdout, /ab-1c6299aa +2026-02-01 +b won by 2\.00 +Newer question/);
+  assert.doesNotMatch(listed.stdout, /Older question/);
+  assert.equal((await crucible(["list", "zzz"], env, root)).code, 2);
+
+  const board = await crucible(["status"], env, root);
+  assert.match(board.stdout, /^Nothing is running\./);
+  assert.deepEqual(JSON.parse((await crucible(["status", "--json"], env, root)).stdout), []);
+
+  // Without a terminal to ask in, delete needs --yes, and then removes the entry.
+  const unasked = await crucible(["delete", "1c627"], env, root);
+  assert.equal(unasked.code, 2);
+  await access(join(root, "archive", "older"));
+  const deleted = await crucible(["delete", "1c627", "--yes"], env, root);
+  assert.equal(deleted.code, 0, deleted.stderr);
+  assert.match(deleted.stdout, /Deleted ab-1c627201/);
+  await assert.rejects(access(join(root, "archive", "older")));
+});
+
+test("series reads the archive, so pruned runs still count", async (t) => {
+  const root = await tempDirectory(t, "crucible-cli-");
+  const env = { CRUCIBLE_CONFIG: "/dev/null", CRUCIBLE_ARCHIVE_ROOT: join(root, "archive"), CRUCIBLE_RUNS_ROOT: join(root, "runs") };
+  for (const [name, runId, totals] of [["one", "ab-00000011", { a: 8, b: 6 }], ["two", "ab-00000012", { a: 5, b: 7 }]] as const) {
+    await mkdir(join(root, "archive", name), { recursive: true });
+    await writeFile(join(root, "archive", name, "result.json"), JSON.stringify(judgedResult({ runId, series: "pair", totals })));
+  }
+  const series = await crucible(["series", "pair"], env, root);
+  assert.equal(series.code, 0, series.stderr);
+  assert.match(series.stdout, /2 runs: a 1 · b 1\./);
+  const typo = await crucible(["series", "piar"], env, root);
+  assert.equal(typo.code, 2);
+  assert.match(typo.stderr, /Did you mean pair\?/);
+});
+
+test("show opens the report, or serves an arm's output and opens the page that stands for it", async (t) => {
+  const root = await tempDirectory(t, "crucible-cli-");
+  // A stand-in for macOS open, so the test records what would open instead of opening it.
+  await mkdir(join(root, "bin"));
+  await writeFile(join(root, "bin", "open"), `#!/bin/sh\necho "$1" >> "${join(root, "opened")}"\n`);
+  await chmod(join(root, "bin", "open"), 0o755);
+  const env = { CRUCIBLE_CONFIG: "/dev/null", CRUCIBLE_ARCHIVE_ROOT: join(root, "archive"), CRUCIBLE_RUNS_ROOT: join(root, "runs"), PATH: `${join(root, "bin")}:${process.env.PATH}` };
+  const entry = join(root, "archive", "pages");
+  await mkdir(join(entry, "outputs", "a", "more"), { recursive: true });
+  await writeFile(join(entry, "result.json"), JSON.stringify(judgedResult({ runId: "ab-00000021" })));
+  await writeFile(join(entry, "report.html"), "<!doctype html>");
+  await writeFile(join(entry, "outputs", "a", "about.html"), "<p>about</p>");
+  await writeFile(join(entry, "outputs", "a", "index.html"), "<p>home</p>");
+  await writeFile(join(entry, "outputs", "a", "more", "deep.svg"), "<svg/>");
+
+  const report = await crucible(["show", "00000021"], env, root);
+  assert.equal(report.code, 0, report.stderr);
+  assert.equal((await readFile(join(root, "opened"), "utf8")).trim(), join(entry, "report.html"));
+
+  const wrongArm = await crucible(["show", "00000021", "aa"], env, root);
+  assert.equal(wrongArm.code, 2);
+  assert.match(wrongArm.stderr, /has no arm aa\.\n  Did you mean a\?/);
+
+  const served = spawn(process.execPath, [CLI, "show", "00000021", "a"], { env: { ...process.env, ...env }, cwd: root });
+  t.after(() => served.kill("SIGKILL"));
+  const line = await new Promise<string>((resolve, reject) => {
+    let out = "";
+    served.stdout.on("data", (chunk) => {
+      out += chunk;
+      if (out.includes("Ctrl-C")) resolve(out);
+    });
+    served.on("exit", () => reject(new Error(`show exited: ${out}`)));
+  });
+  const url = line.match(/at (http:\/\/127\.0\.0\.1:\d+\/\S+)/)![1]!;
+  assert.match(url, /\/index\.html$/, "index.html stands for the arm, before about.html");
+  assert.match(line, /Also: about\.html, more\/deep\.svg/);
+  assert.equal(await (await fetch(url)).text(), "<p>home</p>");
+  const exited = new Promise((resolve) => served.once("exit", resolve));
+  served.kill("SIGINT");
+  assert.equal(await exited, 0);
+});
+
+test("logs prints the end of a detached run's log", async (t) => {
+  const { run, paths, root } = await prepareFixture(t);
+  const env = { CRUCIBLE_CONFIG: "/dev/null", CRUCIBLE_RUNS_ROOT: paths.runRoot, CRUCIBLE_TEMP_ROOT: paths.tempRoot, CRUCIBLE_ARCHIVE_ROOT: paths.archiveRoot };
+  const none = await crucible(["logs"], env, root);
+  assert.equal(none.code, 2);
+  assert.match(none.stderr, /has no runner\.log\.\n  Only a run started with --detach writes one\./);
+  await writeFile(join(run.runDir, "runner.log"), Array.from({ length: 50 }, (_, index) => `line ${index + 1}`).join("\n") + "\n");
+  const logs = await crucible(["logs", run.runId.slice(3, 8)], env, root);
+  assert.equal(logs.code, 0, logs.stderr);
+  assert.match(logs.stdout, /^line 11\n[\s\S]*line 50\n$/);
 });

@@ -102,12 +102,16 @@ archiveRoot: ~/.crucible/archive  # where finished results are saved
 The same workflow is available manually:
 
 ```sh
-crucible run examples/first-test/experiment.yaml
-crucible status <run-id> --watch
-crucible ui
+crucible run examples/first-test/experiment.yaml --detach
+crucible status --watch      # follow every run at work
+crucible result              # the newest result: outcome, scores, time and tokens
+crucible show 1c62 <arm>     # serve one arm's output live; without an arm, open the report
+crucible                     # runs at work, runs not archived, and the newest results
 ```
 
-The example compares Claude Code at low and high effort. Change `producer.agent` or `judge.agent` to use Codex or Cursor; each selected provider needs a login. `run` prints the run ID early, then saves the report and archives the outputs when it finishes. It then removes the run records of archived runs more than 7 days old.
+A run is named by its ID, or any unique start of it, such as `1c62`. `crucible help` lists every command and `crucible help <command>` explains one.
+
+The example compares Claude Code at low and high effort. Change `producer.agent` or `judge.agent` to use Codex or Cursor; each selected provider needs a login. `run` prints the run ID early, then saves the report and archives the outputs when it finishes. It then removes the run records of runs more than 7 days old that are archived or never finished.
 
 The agents reach their providers through the `crucible run` process, so closing its terminal stops them. Add `--detach` to run in the background instead: Crucible prints the run ID and a log path, and the run keeps going after the terminal or agent session closes.
 

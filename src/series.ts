@@ -1,6 +1,5 @@
 import { describeTokens } from "./cost.js";
-import type { ListedRun } from "./run.js";
-import { table } from "./status.js";
+import { table } from "./term.js";
 import type { JudgedResult, RunResult, TokenCounts } from "./types.js";
 import { isJudged } from "./verdict.js";
 
@@ -8,24 +7,16 @@ const MISSING = "—";
 const UNJUDGED = "not judged";
 const NONE_JUDGED = "no judged run";
 
-/** One cell summing up a reported run: winner, every total, judge confidence. */
-export function resultCell(result: RunResult | null): string {
-  if (!result) return "";
-  if (!isJudged(result)) return UNJUDGED;
-  const totals = result.arms.map((arm) => total(result, arm.label)).join("–");
-  return `${result.winner} ${totals} ${percent(result.confidence)}`;
-}
-
 /**
  * Every series with reported runs, and how its arms stand. A run with no
  * judgment produced outputs but ranked nothing, so it is counted and then left
  * out of the tally and the means.
  */
-export function renderSeriesIndex(runs: ListedRun[]): string {
+export function renderSeriesIndex(all: RunResult[]): string {
   const bySeries = new Map<string, RunResult[]>();
-  for (const run of runs) {
-    if (!run.series || !run.result) continue;
-    bySeries.set(run.series, [...(bySeries.get(run.series) ?? []), run.result]);
+  for (const result of all) {
+    if (!result.series) continue;
+    bySeries.set(result.series, [...(bySeries.get(result.series) ?? []), result]);
   }
   if (bySeries.size === 0) return "No series has a reported run yet. Set `series:` in an experiment file to group repeated runs.";
   return table(["series", "runs", "tally", "mean total"], [...bySeries.entries()].map(([name, results]) => {
@@ -35,8 +26,8 @@ export function renderSeriesIndex(runs: ListedRun[]): string {
 }
 
 /** The runs of one series, oldest first, with the tally underneath. */
-export function renderSeries(runs: ListedRun[], series: string): string {
-  const results = runs.filter((run) => run.series === series && run.result).map((run) => run.result!);
+export function renderSeries(all: RunResult[], series: string): string {
+  const results = all.filter((result) => result.series === series);
   if (results.length === 0) return `No reported run has series "${series}".`;
   const judged = results.filter(isJudged);
   const labels = armLabels(results);

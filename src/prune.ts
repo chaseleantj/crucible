@@ -1,6 +1,6 @@
 import { archiveOf } from "./archive.js";
 import { removeTree, treeSize } from "./files.js";
-import { runActive } from "./health.js";
+import { runDriven } from "./health.js";
 import { pathsConfig } from "./paths.js";
 import { cleanRun } from "./report.js";
 import { listRuns, loadRunLocation } from "./run.js";
@@ -8,8 +8,8 @@ import type { PathsConfig, RunLocation, RunState } from "./types.js";
 
 /**
  * A run whose work is over: judged, reported, or already cleaned. Everything
- * else — prepared, running, failed, stopped — is either in flight or waiting
- * for a relaunch, so prune leaves it alone.
+ * else — prepared, running, produced, failed, stopped — never finished: it was
+ * left waiting for a relaunch or a judge, and goes once it is old enough.
  */
 const FINISHED_STATES: ReadonlySet<RunState> = new Set<RunState>(["judged", "reported", "cleaned"]);
 
@@ -25,18 +25,22 @@ export interface PruneCandidate extends RunLocation {
 
 /**
  * Local runs that are safe to drop: finished work the archive already holds a
- * copy of, plus finished unarchived runs older than `olderThanDays` when that
- * is given. The archive itself is only read.
+ * copy of; runs that never finished, once older than `olderThanDays` or else
+ * the automatic window; and finished unarchived runs older than
+ * `olderThanDays` when that is given. A run something still drives is never
+ * one. The archive itself is only read.
  */
 export async function pruneCandidates(olderThanDays?: number, paths: PathsConfig = pathsConfig()): Promise<PruneCandidate[]> {
-  const cutoff = olderThanDays === undefined ? null : Date.now() - olderThanDays * DAY_MS;
+  const before = (days: number | undefined) => (createdAt: string) => days !== undefined && Date.parse(createdAt) < Date.now() - days * DAY_MS;
+  const oldEnough = before(olderThanDays);
+  const abandoned = before(olderThanDays ?? AUTO_PRUNE_MIN_AGE_DAYS);
   const candidates: PruneCandidate[] = [];
   for (const { runId, view } of await listRuns(paths)) {
-    // A finished run can still be judged again; the dashboard's rule for
-    // deletion holds here too.
-    if (!FINISHED_STATES.has(view.state) || runActive(view)) continue;
+    // A run in progress is never touched, whatever its state says.
+    if (await runDriven(view)) continue;
     const archived = await archiveOf(paths.archiveRoot, runId) !== null;
-    if (!archived && !(cutoff !== null && Date.parse(view.createdAt) < cutoff)) continue;
+    const finished = FINISHED_STATES.has(view.state);
+    if (finished ? !archived && !oldEnough(view.createdAt) : !abandoned(view.createdAt)) continue;
     // A run record we cannot read is a run we do not delete.
     const location = await loadRunLocation(runId, paths).catch(() => null);
     if (!location) continue;
@@ -53,11 +57,11 @@ export async function pruneCandidates(olderThanDays?: number, paths: PathsConfig
 export const AUTO_PRUNE_MIN_AGE_DAYS = 7;
 
 /**
- * What `crucible run` sweeps up once it has archived: the archived finished
- * runs older than the window, never the run that just finished. Returns what
- * went.
+ * What `crucible run` sweeps up once it has archived: archived finished runs
+ * and runs that never finished, older than the window, never the run that just
+ * finished. Returns what went.
  */
-export async function pruneOldArchivedRuns(currentRunId: string, paths: PathsConfig = pathsConfig()): Promise<{ count: number; bytes: number }> {
+export async function pruneOldRuns(currentRunId: string, paths: PathsConfig = pathsConfig()): Promise<{ count: number; bytes: number }> {
   const cutoff = Date.now() - AUTO_PRUNE_MIN_AGE_DAYS * DAY_MS;
   const old = (await pruneCandidates(undefined, paths))
     .filter((candidate) => candidate.runId !== currentRunId && Date.parse(candidate.createdAt) < cutoff);

@@ -8,7 +8,7 @@ import { judgePrompt } from "../src/judge.js";
 import { prepareRun } from "../src/prepare.js";
 import { cleanRun, reportRun } from "../src/report.js";
 import { loadRun, loadRunLocation } from "../src/run.js";
-import { resultCell } from "../src/series.js";
+import { describeOutcome } from "../src/html.js";
 import { type SkillCatalogEntry } from "../src/skills.js";
 import { appendRunEvent, setRunState } from "../src/state.js";
 import type { JudgedResult, PathsConfig, Verdict } from "../src/types.js";
@@ -190,7 +190,7 @@ test("one arm is scored against the rubric alone: no margin, no control guess", 
   assert.match(markdown, /\| Criterion \| Weight \| with-tone-skill \|/);
   assert.match(markdown, /One arm ran alone/);
   assert.match(await readFile(join(run.runDir, "report.html"), "utf8"), /One arm ran alone/);
-  assert.equal(resultCell(result), "with-tone-skill 7.00 60%");
+  assert.equal(describeOutcome(result), "with-tone-skill scored 7.00");
 
   // Reporting again rewrites the same report: nothing doubles, and an automatic relaunch is named once.
   await appendRunEvent(run.runDir, { time: "2026-11-15T03:23:59.874Z", producer: producerId, kind: "producer.relaunched", summary: "Setup command failed with 1 on a network error (timeout): sh fixtures/setup.sh\nmore detail" });

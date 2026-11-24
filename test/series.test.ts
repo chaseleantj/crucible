@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { renderSeries, renderSeriesIndex, resultCell } from "../src/series.js";
+import { renderSeries, renderSeriesIndex } from "../src/series.js";
 import type { AgentIdentity, RunResult, UnjudgedResult } from "../src/types.js";
 
 const identity: AgentIdentity = { agent: "claude", model: "claude-haiku-4-5-20251001", effort: null };
@@ -8,20 +8,14 @@ const identity: AgentIdentity = { agent: "claude", model: "claude-haiku-4-5-2025
 test("a series counts an unjudged run as produced and leaves it out of the tally", () => {
   const judged = fixtureResult("ab-00000001", { winner: "fancy", totals: { plain: 6, fancy: 8 } });
   const unjudged = fixtureResult("ab-00000002", null);
-  const rendered = renderSeries([judged, unjudged].map((result) => ({
-    runId: result.runId, name: result.name, series: "skip-judge", view: null as never, result,
-  })), "skip-judge");
+  const rendered = renderSeries([judged, unjudged], "skip-judge");
   assert.match(rendered, /2 \(1 not judged\) runs: plain 0 · fancy 1\./);
   assert.match(rendered, /Mean total: plain 6.00 · fancy 8.00/);
   assert.match(rendered, /ab-00000002\s+2026-09-03\s+not judged\s+—\s+—\s+—/);
-  assert.equal(resultCell(unjudged), "not judged");
-  assert.equal(resultCell(judged), "fancy 6.00–8.00 80%");
 });
 
 test("a series with nothing judged says so instead of showing an empty tally", () => {
-  const runs = [fixtureResult("ab-00000003", null), fixtureResult("ab-00000004", null)].map((result) => ({
-    runId: result.runId, name: result.name, series: "skip-judge", view: null as never, result,
-  }));
+  const runs = [fixtureResult("ab-00000003", null), fixtureResult("ab-00000004", null)];
   const rendered = renderSeries(runs, "skip-judge");
   assert.match(rendered, /2 \(2 not judged\) runs: no judged run\. Mean total: no judged run\./);
   // The index is a table, so the same absence reads as a dash there.
@@ -53,15 +47,9 @@ test("a series tallies its runs by label", () => {
     winner, confidence: 0.8, totals: { mono, refero }, margin: Math.abs(Number((refero - mono).toFixed(2))), scores: [],
     referenceGuess: { arm: null, confidence: 0, correct: null }, summary: "", cost: { mono: null, refero: null }, warnings: [], shots: null,
   });
-  const view = { state: "reported" as const, createdAt: "", updatedAt: "", producers: {} };
-  const runs = [
-    { runId: "ab-00000001", name: "t", series: "s", view: { ...view, runId: "ab-00000001" }, result: result("ab-00000001", "refero", 7.28, 8.03) },
-    { runId: "ab-00000002", name: "t", series: "s", view: { ...view, runId: "ab-00000002" }, result: result("ab-00000002", "mono", 8.5, 7.1) },
-    { runId: "ab-00000003", name: "t", series: "other", view: { ...view, runId: "ab-00000003" }, result: null },
-  ];
+  const runs = [result("ab-00000001", "refero", 7.28, 8.03), result("ab-00000002", "mono", 8.5, 7.1), { ...result("ab-00000003", "mono", 1, 1), series: "other" }];
   const rendered = renderSeries(runs, "s");
   assert.match(rendered, /mono 1 · refero 1/);
   assert.match(rendered, /Mean total: mono 7.89 · refero 7.56/);
-  assert.equal(resultCell(runs[1]!.result), "mono 8.50–7.10 80%");
-  assert.equal(resultCell(null), "");
+  assert.doesNotMatch(rendered, /ab-00000003/);
 });

@@ -1,10 +1,17 @@
+/**
+ * A problem the person running crucible can fix: a mistyped command, a run that
+ * does not exist, an experiment that does not load. It exits 2, and the CLI
+ * prints `hint` under the message, such as the command that was meant.
+ */
 export class UserError extends Error {
   readonly exitCode: number;
+  readonly hint: string | undefined;
 
-  constructor(message: string, exitCode = 2) {
+  constructor(message: string, { exitCode = 2, hint }: { exitCode?: number; hint?: string } = {}) {
     super(message);
     this.name = "UserError";
     this.exitCode = exitCode;
+    this.hint = hint;
   }
 }
 

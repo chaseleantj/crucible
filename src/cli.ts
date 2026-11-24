@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { closeSync, openSync, writeSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { closeSync, existsSync, openSync, writeSync } from "node:fs";
 import { copyFile, constants } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -8,170 +8,479 @@ import { archiveRun } from "./archive.js";
 import { captureRun } from "./capture.js";
 import { loadConfig } from "./config.js";
 import { UserError, errorMessage } from "./errors.js";
+import { findRecord, findRun, newestResult, readResult, reportedResults } from "./find.js";
+import { describeOutcome } from "./html.js";
 import { judgeRun } from "./judge.js";
 import { RUNNER_ROOT, pathsConfig } from "./paths.js";
 import { chromiumProblem } from "./playwright.js";
 import { prepareRun } from "./prepare.js";
-import { AUTO_PRUNE_MIN_AGE_DAYS, formatBytes, pruneCandidates, pruneOldArchivedRuns, pruneRun } from "./prune.js";
+import { AUTO_PRUNE_MIN_AGE_DAYS, formatBytes, pruneCandidates, pruneOldRuns, pruneRun } from "./prune.js";
 import { reportRun, cleanRun } from "./report.js";
-import { isRunId, listRuns, loadRun, loadRunLocation } from "./run.js";
+import { listRuns, loadRun, loadRunLocation } from "./run.js";
 import { agentChecks, startRun, stopRun } from "./runner.js";
 import { harborChecks } from "./harbor.js";
-import { renderSeries, renderSeriesIndex, resultCell } from "./series.js";
-import { renderStatus, statusJson, table, watchStatus } from "./status.js";
-import { checkArchive, scanExperiments } from "./store.js";
+import { renderSeries, renderSeriesIndex } from "./series.js";
+import { boardJson, renderBoard, renderStatus, statusJson, watchBoard, watchStatus } from "./status.js";
+import { checkArchive, deleteEach, scanExperiments, storeRoots, type LiveRun } from "./store.js";
+import { columns, done, either, fit, paint, printError, rule, short, suggest, table, tty, wrap } from "./term.js";
 import { AGENTS, type AgentName, type ResolvedRun, type ShotIndex } from "./types.js";
 import { uiCommand } from "./ui.js";
 import { SETTINGS, loadUserConfig } from "./user-config.js";
+import { openReport, renderResult, serveArm } from "./view.js";
 
-const HELP = `Usage:
-  crucible run <experiment.yaml|run-id> [--no-archive] [--detach]  prepare, produce, judge or capture, report, and archive in one go
-  crucible prepare <experiment.yaml>   freeze inputs and print the run ID
-  crucible start <run-id> [--detach]   launch pending producers (also relaunches failed arms)
-  crucible status <run-id> [--watch|--json]  show, follow, or emit producer progress
-  crucible stop <run-id>               stop a run's producers or judge
-  crucible judge <run-id> [--detach]   judge the anonymous outputs
-  crucible capture <run-id>            picture each arm's pages; for a run with judge: none
-  crucible report <run-id>             write result.json, report.md, and report.html; print the report path
-  crucible archive <run-id> [--to <dir>] [--build-dir <dir>]  copy the run into the archive and print the path
-  crucible clean <run-id> [--yes]      remove the temporary workspace
+type Flags = Map<string, string | true>;
 
-  crucible init [<path>]               write a starter experiment file (default experiment.yaml)
-  crucible list [--json]               live runs and archived results
-  crucible series [<name>]             tally the runs of one series, or list every series
-  crucible check [<dir>...]            validate archive entries (default: the configured archive)
-  crucible prune [--older-than <days>] [--yes]  delete finished local runs the archive already holds; dry run without --yes
-  crucible doctor [<agent>...]         check Harbor, credentials, and Chromium without starting a run
-  crucible config                      show the resolved settings and where each came from
-  crucible ui [--port N] [--no-open]   open the dashboard of running tests and results
+interface Command {
+  group: Group;
+  /** The plain arguments, as help shows them. */
+  args: string;
+  min?: number;
+  /** The most plain arguments it takes; Infinity for a list. */
+  max: number;
+  /** Each option, with the name of its value when it takes one. */
+  flags?: Record<string, { about: string; value?: string }>;
+  summary: string;
+  about?: string;
+  examples?: Array<[string, string]>;
+  action: (args: string[], flags: Flags) => Promise<void>;
+}
 
---detach runs the command in the background, in its own session, so it keeps
-going when the terminal or agent session that launched it exits. It prints
-the run ID and the log path, then returns.`;
+const GROUPS = ["Run an experiment", "Watch and read results", "Look after the store", "Set up"] as const;
+type Group = (typeof GROUPS)[number];
 
-/**
- * Commands that work on the run records and the archive as a whole rather
- * than on one run. A new one is an entry here and a line in HELP.
- */
-const TOOLS: Record<string, (args: string[]) => Promise<void>> = {
-  init: initCommand,
-  list: listCommand,
-  series: async ([name, ...rest]) => {
-    rejectOptions(rest);
-    const runs = await listRuns();
-    stdout.write(`${name ? renderSeries(runs, name) : renderSeriesIndex(runs)}\n`);
-  },
-  check: checkCommand,
-  prune: pruneCommand,
-  doctor: doctorCommand,
-  config: configCommand,
-  ui: uiCommand,
+const RUN_REF = "A run is named by its ID, such as ab-1c627201, or any unique start of it, such as 1c62.";
+const DETACH = {
+  about: "keep going in the background after this terminal or agent session ends",
 };
 
-async function main(args: string[]): Promise<void> {
-  const [command, target, ...options] = args;
-  if (!command || command === "help" || command === "--help" || command === "-h") {
-    stdout.write(`${HELP}\n`);
-    return;
-  }
-  const tool = TOOLS[command];
-  if (tool) return tool(args.slice(1));
-  if (!target) throw new UserError(`${command} requires a file or run ID\n\n${HELP}`);
+// Every command, in the order help lists them.
+const COMMANDS: Record<string, Command> = {
+  run: {
+    group: "Run an experiment",
+    args: "<experiment.yaml | run>",
+    min: 1,
+    max: 1,
+    flags: { "--detach": DETACH, "--no-archive": { about: "leave the result out of the archive" } },
+    summary: "Prepare, produce, judge, report and archive in one go",
+    about: `Stops at the first failure. Given a run instead of a file, it continues that prepared run. After archiving, it prunes archived run records older than ${AUTO_PRUNE_MIN_AGE_DAYS} days.\n\nAlways add --detach when the session that starts it may close first: the credential brokers live in this process, so ending it fails every agent.`,
+    examples: [["crucible run experiment.yaml --detach", "the usual way to start"], ["crucible run 1c62", "continue a prepared run"]],
+    action: runCommand,
+  },
+  prepare: {
+    group: "Run an experiment",
+    args: "<experiment.yaml>",
+    min: 1,
+    max: 1,
+    summary: "Freeze the inputs and print the run ID",
+    action: async ([file]) => {
+      const run = await prepareRun(await loadConfig(file!));
+      // The ID alone in a pipe, so a script can capture it.
+      stdout.write(tty() ? `${done(`Prepared ${paint(["bold", "cyan"], run.runId)}`)}\n${paint("dim", `  Next: crucible start ${run.runId} --detach`)}\n` : `${run.runId}\n`);
+    },
+  },
+  start: {
+    group: "Run an experiment",
+    args: "<run>",
+    min: 1,
+    max: 1,
+    flags: { "--detach": DETACH },
+    summary: "Launch a run's pending producers, relaunching failed or stopped arms",
+    action: async ([ref], flags) => {
+      const run = await loadRun(findRecord(ref!));
+      if (flags.has("--detach")) return launchDetached(run, ["start", run.runId]);
+      if (await startRun(run) === "stopped") {
+        stdout.write(`Stopped ${run.runId}. Relaunch its arms with: crucible start ${run.runId}\n`);
+        return;
+      }
+      stdout.write(`${done(`Producers complete for ${run.runId}`)}\n`);
+    },
+  },
+  stop: {
+    group: "Run an experiment",
+    args: "<run>",
+    min: 1,
+    max: 1,
+    summary: "Stop a run's producers or its judge",
+    about: "Stopped producers are relaunched by crucible start; a stopped judge leaves the outputs ready for another crucible judge.",
+    action: async ([ref]) => {
+      const run = await loadRun(findRecord(ref!));
+      await stopRun(run);
+      stdout.write(`${done(`Stopped ${run.runId}`)}\n`);
+    },
+  },
+  judge: {
+    group: "Run an experiment",
+    args: "<run>",
+    min: 1,
+    max: 1,
+    flags: { "--detach": DETACH },
+    summary: "Judge the anonymous outputs",
+    action: async ([ref], flags) => {
+      const run = await loadRun(findRecord(ref!));
+      if (flags.has("--detach")) return launchDetached(run, ["judge", run.runId]);
+      await judgeRun(run);
+      stdout.write(`${done(`Judgment complete for ${run.runId}`)}\n`);
+    },
+  },
+  capture: {
+    group: "Run an experiment",
+    args: "<run>",
+    min: 1,
+    max: 1,
+    summary: "Picture each arm's pages, for a run with judge: none",
+    action: async ([ref]) => {
+      stdout.write(`${describeCapture(await captureRun(await loadRun(findRecord(ref!))))}\n`);
+    },
+  },
+  report: {
+    group: "Run an experiment",
+    args: "<run>",
+    min: 1,
+    max: 1,
+    summary: "Write result.json and the report, and print the report's path",
+    action: async ([ref]) => {
+      stdout.write(`${await reportRun(await loadRun(findRecord(ref!)))}\n`);
+    },
+  },
+  archive: {
+    group: "Run an experiment",
+    args: "<run>",
+    min: 1,
+    max: 1,
+    flags: {
+      "--to": { about: "archive into this folder instead", value: "dir" },
+      "--build-dir": { about: "take each arm's pages from this build folder in its workspace", value: "dir" },
+    },
+    summary: "Copy the run into the archive and print the entry's path",
+    action: async ([ref], flags) => {
+      const run = await loadRun(findRecord(ref!));
+      stdout.write(`${await archiveRun(run, flags.get("--to") as string | undefined, flags.get("--build-dir") as string | undefined)}\n`);
+    },
+  },
+  list: {
+    group: "Watch and read results",
+    args: "[filter]",
+    max: 1,
+    flags: { "--all": { about: "every result, not only the newest" }, "--json": { about: "the whole store as JSON" } },
+    summary: "Runs at work, runs not archived, and the newest results",
+    about: "A filter keeps the runs whose ID, name, series or arms contain it. This is what crucible on its own runs.",
+    examples: [["crucible list", "what's going on"], ["crucible list peak-presentation", "one experiment's runs"], ["crucible list --all", "every result"]],
+    action: listCommand,
+  },
+  status: {
+    group: "Watch and read results",
+    args: "[run]",
+    max: 1,
+    flags: { "--watch": { about: "redraw as it changes, until no agent is at work" }, "--json": { about: "the same view as JSON, for an agent" } },
+    summary: "Show how a run's agents are doing, or every run at work",
+    about: `Each agent's state, time against its budget, last activity, tool calls and changed files, with the guest slots this Mac is using. Without a run it shows every run with an agent at work. ${RUN_REF}\n\nStates: running is fine; quiet means five minutes without output and stalled fifteen; near timeout means past 80% of the budget.`,
+    examples: [["crucible status --watch", "follow everything that is running"], ["crucible status 1c62 --json", "one run, for an agent"]],
+    action: async ([ref], flags) => {
+      if (!ref) {
+        if (flags.has("--json")) stdout.write(`${await boardJson()}\n`);
+        else if (flags.has("--watch")) await watchBoard();
+        else stdout.write(`${await renderBoard()}\n`);
+        return;
+      }
+      const run = await loadRun(findRecord(ref));
+      if (flags.has("--json")) stdout.write(`${await statusJson(run)}\n`);
+      else if (flags.has("--watch")) await watchStatus(run);
+      else stdout.write(`${await renderStatus(run)}\n`);
+    },
+  },
+  result: {
+    group: "Watch and read results",
+    args: "[run]",
+    max: 1,
+    flags: { "--json": { about: "print result.json" } },
+    summary: "Print a run's outcome, scores, time and tokens, and warnings",
+    about: `Without a run, the newest result. Reads the archived copy when there is one, so it works after the run record is pruned. ${RUN_REF}`,
+    examples: [["crucible result", "the newest result"], ["crucible result 1c62", "one run"]],
+    action: async ([ref], flags) => {
+      const found = ref ? findRun(ref) : newestResult();
+      if (flags.has("--json")) {
+        const result = readResult(found);
+        if (!result) throw new UserError(`${found.runId} has no result yet.`);
+        stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else stdout.write(`${renderResult(found)}\n`);
+    },
+  },
+  show: {
+    group: "Watch and read results",
+    args: "[run] [arm] [page]",
+    max: 3,
+    summary: "Open a run's report in the browser, or serve one arm's output live",
+    about: `Without a run, the newest result's report. With an arm, it serves that arm's output on a local port and opens the page that stands for it, or the page you name, until Ctrl-C; served, so scripts, decks and 3D scenes run as they did for the judge. ${RUN_REF}`,
+    examples: [["crucible show", "the newest report"], ["crucible show 1c62 beyond-correct", "one arm, live"], ["crucible show 1c62 x2 slides/index.html", "a page of it"]],
+    action: async ([ref, arm, page]) => {
+      const found = ref ? findRun(ref) : newestResult();
+      if (arm) await serveArm(found, arm, page);
+      else openReport(found);
+    },
+  },
+  logs: {
+    group: "Watch and read results",
+    args: "[run]",
+    max: 1,
+    flags: { "--follow": { about: "keep printing as the log grows" }, "-f": { about: "the same as --follow" } },
+    summary: "Print the end of a run's runner.log, where a detached run writes",
+    about: `Without a run, the newest one. Read it when a detached run does not start or reads dead. ${RUN_REF}`,
+    examples: [["crucible logs", "the newest run"], ["crucible logs 1c62 -f", "follow one"]],
+    action: async ([ref], flags) => {
+      const runId = ref ? findRecord(ref) : await newestRecord();
+      const log = join(pathsConfig().runRoot, runId, "runner.log");
+      if (!existsSync(log)) throw new UserError(`${runId} has no runner.log.`, { hint: "Only a run started with --detach writes one." });
+      if (tty()) stdout.write(`${rule(`${runId} runner.log`)}\n`);
+      spawnSync("tail", ["-n", "40", ...(flags.has("--follow") || flags.has("-f") ? ["-f"] : []), log], { stdio: "inherit" });
+    },
+  },
+  series: {
+    group: "Watch and read results",
+    args: "[name]",
+    max: 1,
+    summary: "Tally the runs of one series, or list every series",
+    action: async ([name]) => {
+      const results = reportedResults();
+      if (name && !results.some((result) => result.series === name)) {
+        const near = suggest(name, results.map((result) => result.series).filter((series): series is string => !!series));
+        throw new UserError(`No reported run has series ${name}.`, { hint: near.length ? `Did you mean ${either(near)}?` : "crucible series lists every series." });
+      }
+      stdout.write(`${name ? renderSeries(results, name) : renderSeriesIndex(results)}\n`);
+    },
+  },
+  clean: {
+    group: "Look after the store",
+    args: "<run>",
+    min: 1,
+    max: 1,
+    flags: { "--yes": { about: "skip the confirmation" } },
+    summary: "Remove a run's temporary workspaces, keeping its record",
+    action: async ([ref], flags) => {
+      // Cleanup only needs to know where the run put its workspace, so a run
+      // whose frozen experiment no longer loads can still be cleaned.
+      const run = await loadRunLocation(findRecord(ref!));
+      stdout.write(`Temporary workspace: ${run.tempDir}\n`);
+      if (!flags.has("--yes") && !await confirm("Remove this temporary workspace?", "Cleanup")) {
+        stdout.write("Cleanup cancelled.\n");
+        return;
+      }
+      for (const removed of await cleanRun(run)) stdout.write(`Removed ${removed}\n`);
+    },
+  },
+  delete: {
+    group: "Look after the store",
+    args: "<run...>",
+    min: 1,
+    max: Infinity,
+    flags: { "--yes": { about: "skip the confirmation" } },
+    summary: "Delete runs for good: the archive entry and the run record",
+    about: `A run with an agent at work is refused. It asks before deleting, unless --yes is given; without a terminal to ask in, --yes is required. ${RUN_REF}`,
+    examples: [["crucible delete 1c62 8b71", "two runs"]],
+    action: deleteCommand,
+  },
+  prune: {
+    group: "Look after the store",
+    args: "",
+    max: 0,
+    flags: {
+      "--older-than": { about: `also take finished runs never archived, older than this; unfinished runs go after this rather than ${AUTO_PRUNE_MIN_AGE_DAYS}`, value: "days" },
+      "--yes": { about: "remove them; without it, a dry run" },
+    },
+    summary: "Delete run records the archive holds, and old runs that never finished",
+    action: pruneCommand,
+  },
+  check: {
+    group: "Look after the store",
+    args: "[dir...]",
+    max: Infinity,
+    summary: "Validate archive entries, by default the whole archive",
+    action: checkCommand,
+  },
+  init: {
+    group: "Set up",
+    args: "[path]",
+    max: 1,
+    summary: "Write a starter experiment file, experiment.yaml by default",
+    action: initCommand,
+  },
+  doctor: {
+    group: "Set up",
+    args: "[agent...]",
+    max: Infinity,
+    summary: "Check Harbor, provider logins and Chromium without starting a run",
+    action: doctorCommand,
+  },
+  config: {
+    group: "Set up",
+    args: "",
+    max: 0,
+    summary: "Show the resolved settings and where each came from",
+    action: configCommand,
+  },
+  ui: {
+    group: "Set up",
+    args: "",
+    max: 0,
+    flags: { "--port": { about: "serve on this port, 8300 by default", value: "N" }, "--no-open": { about: "don't open a browser" } },
+    summary: "Serve the dashboard of runs and results",
+    action: async (_args, flags) => uiCommand([
+      ...(flags.has("--port") ? ["--port", flags.get("--port") as string] : []),
+      ...(flags.has("--no-open") ? ["--no-open"] : []),
+    ]),
+  },
+  help: {
+    group: "Set up",
+    args: "[command]",
+    max: 1,
+    summary: "Show help for crucible or one of its commands",
+    action: async ([name]) => {
+      if (name && !(name in COMMANDS)) {
+        const near = suggest(name, Object.keys(COMMANDS));
+        throw new UserError(`No command named ${name}.`, { hint: near.length ? `Did you mean ${either(near)}?` : "Run crucible help to see them." });
+      }
+      stdout.write(help(name));
+    },
+  },
+};
+const HELP_FLAGS = ["-h", "--help"];
 
-  if (command === "prepare") {
-    rejectOptions(options);
-    const run = await prepareRun(await loadConfig(target));
-    stdout.write(`${run.runId}\n`);
+async function main(argv: string[]): Promise<void> {
+  const [first, ...args] = argv;
+  // No command lists what's going on; a leading -h or --help is the overview.
+  const name = first === undefined ? "list" : HELP_FLAGS.includes(first) ? "help" : first;
+  if (name.startsWith("-")) throw new UserError(`Unknown option ${name}.`, { hint: "Run crucible help to see the commands." });
+  const command = COMMANDS[name];
+  if (!command) {
+    const near = suggest(name, Object.keys(COMMANDS));
+    throw new UserError(`Unknown command ${name}.`, { hint: near.length ? `Did you mean crucible ${either(near)}?` : "Run crucible help to see the commands." });
+  }
+  const end = args.includes("--") ? args.indexOf("--") : args.length;
+  if (args.slice(0, end).some((arg) => HELP_FLAGS.includes(arg))) {
+    stdout.write(help(name === "help" ? undefined : name));
     return;
   }
-  if (command === "run") {
-    const archive = !options.includes("--no-archive");
-    const detach = options.includes("--detach");
-    rejectOptions(options.filter((option) => option !== "--no-archive" && option !== "--detach"));
-    // A run ID continues a prepared run; this is also how --detach hands the
-    // run it prepared to the background process.
-    const run = isRunId(target) ? await loadRun(target) : await prepareRun(await loadConfig(target));
-    if (!isRunId(target)) stdout.write(`Prepared ${run.runId}\n`);
-    if (detach) return launchDetached(run, ["run", run.runId, ...(archive ? [] : ["--no-archive"])]);
-    if (await startRun(run) === "stopped") {
-      stdout.write(`Stopped ${run.runId}. Continue it with: crucible run ${run.runId}\n`);
-      return;
-    }
-    stdout.write(`Producers complete for ${run.runId}\n`);
-    // With no judge nothing ranks the outputs, so the runner pictures them
-    // itself and the report says what they cost.
-    if (run.config.judge) await judgeRun(run);
-    else stdout.write(`${describeCapture(await captureRun(run))}\n`);
-    stdout.write(`Report: ${await reportRun(run)}\n`);
-    // Archiving copies the producer workspaces, so it has to happen before an
-    // automatic cleanup removes them.
-    if (archive && run.config.archive) {
-      stdout.write(`Archive: ${await archiveRun(run)}\n`);
-      await pruneAfterArchive(run.runId);
-    }
-    if (run.config.cleanup === "automatic") await cleanRun(run);
-    return;
-  }
+  const { positional, flags } = parse(name, args);
+  await command.action(positional, flags);
+}
 
-  // Cleanup only needs to know where the run put its workspace, so a run whose
-  // frozen experiment no longer loads can still be cleaned.
-  if (command === "clean") {
-    rejectOptions(options.filter((option) => option !== "--yes"));
-    const run = await loadRunLocation(target);
-    stdout.write(`Temporary workspace: ${run.tempDir}\n`);
-    if (!options.includes("--yes") && !await confirmCleanup()) {
-      stdout.write("Cleanup cancelled.\n");
-      return;
+/** Splits a command's arguments into plain ones and its options, rejecting anything it doesn't take. */
+function parse(name: string, list: string[]): { positional: string[]; flags: Flags } {
+  const { min = 0, max, flags: known = {} } = COMMANDS[name]!;
+  const positional: string[] = [];
+  const flags: Flags = new Map();
+  for (let index = 0; index < list.length; index++) {
+    const arg = list[index]!;
+    // Everything after -- is a plain argument, even if it starts with a dash.
+    if (arg === "--") {
+      positional.push(...list.slice(index + 1));
+      break;
     }
-    for (const removed of await cleanRun(run)) stdout.write(`Removed ${removed}\n`);
-    return;
+    if (!arg.startsWith("-") || arg === "-") {
+      positional.push(arg);
+      continue;
+    }
+    const [flag, inline] = arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
+    const spec = known[flag];
+    if (!spec) {
+      const near = suggest(flag, Object.keys(known));
+      throw new UserError(`crucible ${name} has no option ${flag}.`, {
+        hint: near.length ? `Did you mean ${either(near)}?` : Object.keys(known).length ? `It takes ${either(Object.keys(known))}.` : `It takes no options. See crucible help ${name}.`,
+      });
+    }
+    if (flags.has(flag)) throw new UserError(`${flag} is given twice.`);
+    if (spec.value) {
+      const value = inline ?? list[++index];
+      if (value === undefined || value === "" || value.startsWith("-")) throw new UserError(`${flag} needs a ${spec.value}.`, { hint: `Usage: ${synopsis(name)}` });
+      flags.set(flag, value);
+    } else {
+      if (inline !== undefined) throw new UserError(`${flag} takes no value.`);
+      flags.set(flag, true);
+    }
   }
+  if (positional.some((arg) => !arg.trim())) throw new UserError("An argument is empty.", { hint: `Usage: ${synopsis(name)}` });
+  if (positional.length < min) throw new UserError(`crucible ${name} needs ${COMMANDS[name]!.args.split(" ")[0]}.`, { hint: `Usage: ${synopsis(name)}` });
+  if (positional.length > max) {
+    const wanted = max === 0 ? "takes no arguments" : `takes at most ${max} argument${max === 1 ? "" : "s"}`;
+    throw new UserError(`crucible ${name} ${wanted}, not ${positional.length}.`, { hint: `Usage: ${synopsis(name)}` });
+  }
+  return { positional, flags };
+}
 
-  const run = await loadRun(target);
-  if ((command === "start" || command === "judge") && options.includes("--detach")) {
-    rejectOptions(options.filter((option) => option !== "--detach"));
-    return launchDetached(run, [command, run.runId]);
-  }
-  if (command === "start") {
-    rejectOptions(options);
-    if (await startRun(run) === "stopped") {
-      stdout.write(`Stopped ${run.runId}. Relaunch its arms with: crucible start ${run.runId}\n`);
-      return;
+function synopsis(name: string): string {
+  const { args, flags = {} } = COMMANDS[name]!;
+  return ["crucible", name, args, ...Object.entries(flags).map(([flag, { value }]) => `[${flag}${value ? ` <${value}>` : ""}]`)].filter(Boolean).join(" ");
+}
+
+// The overview, or one command's page.
+function help(name?: string): string {
+  const heading = (text: string) => paint(["bold", "underline"], text);
+  const dim = (text: string) => paint("dim", text);
+  const lines: string[] = [];
+  if (!name) {
+    lines.push(`${paint(["bold", "magenta"], "crucible")} ${dim("— blinded A/B tests of coding agents, their skills, models and tools")}`, "");
+    lines.push(heading("Usage"), `  crucible ${dim("<command> [arguments] [options]")}`, `  crucible ${dim("            the same as crucible list")}`, "");
+    const width = Math.max(...Object.entries(COMMANDS).map(([key, { args }]) => `${key} ${args}`.trimEnd().length));
+    for (const group of GROUPS) {
+      lines.push(heading(group));
+      for (const [key, { args, summary }] of Object.entries(COMMANDS).filter(([, command]) => command.group === group)) {
+        const left = `${key} ${args}`.trimEnd();
+        // A summary too long for the terminal wraps under itself, not under the command.
+        const text = wrap(summary, columns(), " ".repeat(width + 5)).trimStart();
+        lines.push(`  ${paint("cyan", key)}${args ? ` ${dim(args)}` : ""}${" ".repeat(width - left.length)}   ${text}`);
+      }
+      lines.push("");
     }
-    stdout.write(`Producers complete for ${run.runId}\n`);
-  } else if (command === "status") {
-    rejectOptions(options.filter((option) => option !== "--watch" && option !== "--json"));
-    if (options.includes("--json")) stdout.write(`${await statusJson(run)}\n`);
-    else if (options.includes("--watch")) await watchStatus(run);
-    else stdout.write(`${await renderStatus(run)}\n`);
-  } else if (command === "stop") {
-    rejectOptions(options);
-    await stopRun(run);
-    stdout.write(`Stopped ${run.runId}\n`);
-  } else if (command === "judge") {
-    rejectOptions(options);
-    await judgeRun(run);
-    stdout.write(`Judgment complete for ${run.runId}\n`);
-  } else if (command === "capture") {
-    rejectOptions(options);
-    stdout.write(`${describeCapture(await captureRun(run))}\n`);
-  } else if (command === "report") {
-    rejectOptions(options);
-    stdout.write(`${await reportRun(run)}\n`);
-  } else if (command === "archive") {
-    const values: Record<string, string> = {};
-    for (let index = 0; index < options.length; index += 2) {
-      const option = options[index]!;
-      if (option !== "--to" && option !== "--build-dir") rejectOptions([option]);
-      const value = options[index + 1];
-      if (!value || value.startsWith("--")) throw new UserError(`${option} requires a directory`);
-      if (values[option]) throw new UserError(`Repeated option: ${option}`);
-      values[option] = value;
-    }
-    stdout.write(`${await archiveRun(run, values["--to"], values["--build-dir"])}\n`);
+    lines.push(heading("Examples"), ...rows([
+      ["crucible run experiment.yaml --detach", "start a test in the background"],
+      ["crucible status --watch", "follow everything that is running"],
+      ["crucible result", "the newest result, in the terminal"],
+      ["crucible show 1c62 x2", "open one arm's output live"],
+    ]), "");
+    lines.push(dim(wrap(`${RUN_REF} Run crucible help <command> for a command's details, or add -h to any command. Docs: docs/commands.md.`, Math.min(columns(), 88))));
   } else {
-    throw new UserError(`Unknown command: ${command}\n\n${HELP}`);
+    const { summary, about, flags = {}, examples = [] } = COMMANDS[name]!;
+    const title = `crucible ${name}`;
+    lines.push(`${paint(["bold", "magenta"], title)} ${dim(fit(`— ${summary.charAt(0).toLowerCase()}${summary.slice(1)}`, columns() - title.length - 1))}`, "");
+    lines.push(heading("Usage"), `  ${synopsis(name)}`, "");
+    if (about) lines.push(wrap(about, Math.min(columns(), 88), "  "), "");
+    const options: Array<[string, string]> = [...Object.entries(flags).map(([flag, { about: text, value }]): [string, string] => [`${flag}${value ? ` <${value}>` : ""}`, text]), ["-h, --help", "show this help"]];
+    lines.push(heading("Options"), ...rows(options, (text) => paint("cyan", text)), "");
+    if (examples.length) lines.push(heading("Examples"), ...rows(examples), "");
+    lines.pop();
   }
+  return `${lines.join("\n")}\n`;
+
+  function rows(pairs: Array<[string, string]>, left = (text: string) => text): string[] {
+    const width = Math.max(...pairs.map(([text]) => text.length));
+    return pairs.map(([text, note]) => `  ${left(text)}${note ? `${" ".repeat(width - text.length)}   ${dim(fit(note, columns() - width - 5))}` : ""}`);
+  }
+}
+
+async function runCommand([target]: string[], flags: Flags): Promise<void> {
+  const archive = !flags.has("--no-archive");
+  // A run instead of a file continues that prepared run; this is also how
+  // --detach hands the run it prepared to the background process.
+  const isFile = existsSync(target!) || /\.ya?ml$/i.test(target!);
+  const run = isFile ? await prepareRun(await loadConfig(target!)) : await loadRun(findRecord(target!));
+  if (isFile) stdout.write(`${done(`Prepared ${run.runId}`)}\n`);
+  if (flags.has("--detach")) return launchDetached(run, ["run", run.runId, ...(archive ? [] : ["--no-archive"])]);
+  if (await startRun(run) === "stopped") {
+    stdout.write(`Stopped ${run.runId}. Continue it with: crucible run ${run.runId}\n`);
+    return;
+  }
+  stdout.write(`${done(`Producers complete for ${run.runId}`)}\n`);
+  // With no judge nothing ranks the outputs, so the runner pictures them
+  // itself and the report says what they cost.
+  if (run.config.judge) await judgeRun(run);
+  else stdout.write(`${describeCapture(await captureRun(run))}\n`);
+  stdout.write(`${done(`Report: ${await reportRun(run)}`)}\n`);
+  // Archiving copies the producer workspaces, so it has to happen before an
+  // automatic cleanup removes them.
+  if (archive && run.config.archive) {
+    stdout.write(`${done(`Archive: ${await archiveRun(run)}`)}\n`);
+    await pruneAfterArchive(run.runId);
+  }
+  if (run.config.cleanup === "automatic") await cleanRun(run);
 }
 
 /**
@@ -191,7 +500,7 @@ function launchDetached(run: ResolvedRun, args: string[]): void {
     });
     child.unref();
     stdout.write([
-      `Running ${run.runId} in the background (pid ${child.pid}).`,
+      done(`Running ${run.runId} in the background (pid ${child.pid}).`),
       `Log: ${log}`,
       `Follow it with: crucible status ${run.runId} --watch`,
       "",
@@ -201,9 +510,15 @@ function launchDetached(run: ResolvedRun, args: string[]): void {
   }
 }
 
+/** The newest run record, for commands that default to it. */
+async function newestRecord(): Promise<string> {
+  const runs = await listRuns();
+  if (runs.length === 0) throw new UserError("There are no runs.", { hint: "crucible run <experiment.yaml> --detach starts one." });
+  return runs.at(-1)!.runId;
+}
+
 /** A starter experiment, copied from the one this package ships; never over an existing file. */
-async function initCommand([target = "experiment.yaml", ...rest]: string[]): Promise<void> {
-  rejectOptions(rest);
+async function initCommand([target = "experiment.yaml"]: string[]): Promise<void> {
   const destination = resolve(target);
   try {
     await copyFile(resolve(RUNNER_ROOT, "example.yaml"), destination, constants.COPYFILE_EXCL);
@@ -211,40 +526,92 @@ async function initCommand([target = "experiment.yaml", ...rest]: string[]): Pro
     if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new UserError(`${destination} already exists; choose another path`);
     throw error;
   }
-  stdout.write(`Wrote ${destination}. Edit its arms, source, task, and judge, then: crucible run ${target}\n`);
+  stdout.write(`${done(`Wrote ${destination}.`)} Edit its arms, source, task, and judge, then: crucible run ${target}\n`);
 }
 
-/** Live runs, then the archive, both read through the store. */
-async function listCommand(options: string[]): Promise<void> {
-  const json = options.includes("--json");
-  rejectOptions(options.filter((option) => option !== "--json"));
+/** How many results `list` shows in a terminal without --all or a filter. */
+const NEWEST = 12;
+
+/** Runs at work, then runs not archived, then the newest archived results, all read through the store. */
+async function listCommand([filter]: string[], flags: Flags): Promise<void> {
   const { runRoot, archiveRoot } = pathsConfig();
   const scan = scanExperiments({ archiveRoot, runsRoot: runRoot });
-  if (json) {
+  if (flags.has("--json")) {
     stdout.write(`${JSON.stringify(scan, null, 2)}\n`);
     return;
   }
-  const live = [...scan.live.inFlight, ...scan.live.unfinished];
-  stdout.write(`Live runs in ${runRoot}\n`);
-  stdout.write(live.length === 0 ? "None.\n" : `${table(["run", "phase", "started", "name"], live.map((run) =>
-    [run.runId, run.phase, run.startedAt.slice(0, 10), run.name]))}\n`);
-  const archived = scan.questions.flatMap((question) => question.runs);
-  stdout.write(`\nArchive in ${archiveRoot}: ${archived.length} results in ${scan.questions.length} questions, ${scan.reportsOnly.length} reports only\n`);
-  if (archived.length > 0 || scan.reportsOnly.length > 0) {
-    stdout.write(`${table(["run", "reported", "series", "result", "entry"], [
-      ...archived.map(({ name, result }) => [result.runId, result.reportedAt.slice(0, 10), result.series ?? "", resultCell(result), name]),
-      ...scan.reportsOnly.map(({ name }) => ["—", "", "", "report only", name]),
-    ])}\n`);
+  const needle = filter?.toLowerCase() ?? "";
+  const matches = (...fields: Array<string | null | undefined>) => !needle || fields.some((field) => field?.toLowerCase().includes(needle));
+  const keep = (run: LiveRun) => matches(run.runId, run.name, ...run.labels);
+  const inFlight = scan.live.inFlight.filter(keep);
+  const unfinished = scan.live.unfinished.filter(keep);
+  const results = scan.questions.flatMap((question) => question.runs)
+    .filter(({ name, result }) => matches(result.runId, result.name, result.series, name, ...result.arms.map((arm) => arm.label)))
+    .sort((a, b) => b.result.reportedAt.localeCompare(a.result.reportedAt));
+  // A pipe gets every result: an agent reading it must not miss a run.
+  const shown = flags.has("--all") || needle || !tty() ? results : results.slice(0, NEWEST);
+  if (needle && inFlight.length + unfinished.length + results.length === 0) {
+    throw new UserError(`Nothing matches ${filter}.`, { hint: "Try a shorter word, or crucible list --all." });
   }
+
+  const blocks: string[] = [];
+  const section = (title: string, count: string) => `${paint("bold", title)}${tty() ? `  ${paint("dim", count)}` : ""}`;
+  const live = (run: LiveRun) => [run.runId, run.phase, run.startedAt.slice(0, 10), run.name];
+  const phaseColour = (phase: string) => phase === "producing" || phase === "judging" ? "green" : /failed|stopped|interrupted/.test(phase) ? "red" : "yellow";
+  const liveStyle = (cell: string, _row: number, column: number) => column === 0 ? paint("cyan", cell) : column === 1 ? paint(phaseColour(cell), cell) : column === 2 ? paint("dim", cell) : cell;
+  if (inFlight.length > 0) {
+    blocks.push(`${section("Running", `${inFlight.length} · crucible status --watch to follow`)}\n${table(["run", "phase", "started", "name"], inFlight.map(live), { flex: 3, style: liveStyle })}`);
+  }
+  if (unfinished.length > 0) {
+    blocks.push(`${section("Not archived", `${unfinished.length} · in ${short(runRoot)}`)}\n${table(["run", "phase", "started", "name"], unfinished.map(live), { flex: 3, style: liveStyle })}`);
+  }
+  const counted = shown.length < results.length ? `newest ${shown.length} of ${results.length}` : `${results.length}`;
+  blocks.push(`${section("Results", `${counted} · in ${short(archiveRoot)}`)}\n${shown.length === 0 ? paint("dim", "None yet.") : table(
+    ["run", "reported", "outcome", "name"],
+    shown.map(({ result }) => [result.runId, result.reportedAt.slice(0, 10), describeOutcome(result), result.name]),
+    { flex: 3, style: (cell, _row, column) => column === 0 ? paint("cyan", cell) : column === 1 ? paint("dim", cell) : column === 2 && cell === "Not judged" ? paint("dim", cell) : cell },
+  )}`);
+  if (scan.reportsOnly.length > 0 && !needle) blocks.push(paint("dim", `${scan.reportsOnly.length} archive entries have a report but no result crucible can read; crucible check says why.`));
+  if (tty()) {
+    const more = shown.length < results.length ? "crucible list --all for every result · " : "";
+    blocks.push(paint("dim", `${more}crucible result <run> for one · crucible help for every command`));
+  }
+  stdout.write(`${blocks.join("\n\n")}\n`);
+}
+
+/** Deletes each named run, its archive entry and run record both, after one confirmation. */
+async function deleteCommand(refs: string[], flags: Flags): Promise<void> {
+  const roots = storeRoots();
+  const found = [...new Map(refs.map((ref) => findRun(ref, roots)).map((run) => [run.runId, run])).values()];
+  // Deleting an archive entry takes its run record with it.
+  const selections = found.map((run) => [run.entry ?? run.record!]);
+  const planned = deleteEach(roots, selections, { dryRun: true });
+  const refused = planned.flatMap((outcome, index) => "error" in outcome ? [`${found[index]!.runId}: ${outcome.error.message}`] : []);
+  if (refused.length > 0) throw new UserError(refused.join("\n"), { hint: "Nothing was deleted." });
+  for (const [index, run] of found.entries()) {
+    const result = readResult(run);
+    stdout.write(`${paint(["bold", "cyan"], run.runId)}  ${result?.name ?? ""}\n`);
+    for (const path of (planned[index] as { deleted: string[] }).deleted) stdout.write(`  ${paint("dim", short(path))}\n`);
+  }
+  if (!flags.has("--yes") && !await confirm(`Delete ${found.length === 1 ? "this run" : `these ${found.length} runs`} for good?`, "Deleting")) {
+    stdout.write("Nothing deleted.\n");
+    return;
+  }
+  const outcomes = deleteEach(roots, selections);
+  for (const [index, outcome] of outcomes.entries()) {
+    if ("error" in outcome) printError(`${found[index]!.runId}: ${outcome.error.message}`);
+    else stdout.write(`${done(`Deleted ${found[index]!.runId}`)}\n`);
+  }
+  if (outcomes.some((outcome) => "error" in outcome)) process.exitCode = 1;
 }
 
 async function checkCommand(targets: string[]): Promise<void> {
-  const options = targets.filter((target) => target.startsWith("-"));
-  rejectOptions(options);
   const results = (targets.length > 0 ? targets : [pathsConfig().archiveRoot]).map(checkArchive);
   const problems = results.flatMap((result) => result.problems);
-  for (const problem of problems) process.stderr.write(`${problem}\n`);
-  stdout.write(`Checked ${results.reduce((sum, result) => sum + result.entries, 0)} entries; ${problems.length} problems.\n`);
+  for (const problem of problems) process.stderr.write(`${tty(process.stderr) ? paint("red", "✖ ", process.stderr) : ""}${problem}\n`);
+  const entries = results.reduce((sum, result) => sum + result.entries, 0);
+  const line = `Checked ${entries} entries; ${problems.length} problems.`;
+  stdout.write(`${problems.length === 0 ? done(line) : line}\n`);
   if (problems.length > 0) process.exitCode = 1;
 }
 
@@ -257,7 +624,7 @@ async function checkCommand(targets: string[]): Promise<void> {
  */
 async function doctorCommand(names: string[]): Promise<void> {
   const unknown = names.filter((name) => !(AGENTS as readonly string[]).includes(name));
-  if (unknown.length > 0) throw new UserError(`Unknown agent: ${unknown.join(", ")}. Choose from ${AGENTS.join(", ")}`);
+  if (unknown.length > 0) throw new UserError(`Unknown agent: ${unknown.join(", ")}.`, { hint: `Choose from ${either([...AGENTS])}.` });
   const agents = (names.length > 0 ? names : [...AGENTS]) as AgentName[];
   const checks = await agentChecks(agents);
   const chromium = await chromiumProblem();
@@ -266,7 +633,12 @@ async function doctorCommand(names: string[]): Promise<void> {
     { name: "Chromium for screenshots", passed: !chromium, ...(chromium ? { detail: chromium } : {}) },
   ];
   for (const check of [...checks, ...environment]) {
-    stdout.write(`${check.passed ? "ok  " : "FAIL"}  ${check.name}${check.detail ? `: ${check.detail}` : ""}\n`);
+    if (!tty()) {
+      stdout.write(`${check.passed ? "ok  " : "FAIL"}  ${check.name}${check.detail ? `: ${check.detail}` : ""}\n`);
+      continue;
+    }
+    stdout.write(`${check.passed ? paint("green", "✔") : paint("red", "✖")} ${check.name}\n`);
+    if (check.detail) stdout.write(`${paint(check.passed ? "dim" : "red", wrap(check.detail, Math.min(columns(), 100), "  "))}\n`);
   }
   const ready = agents.filter((agent) => checks.filter((check) => check.name.startsWith(`${agent} `)).every((check) => check.passed));
   const agentsFail = names.length > 0 ? ready.length < agents.length : ready.length === 0;
@@ -274,15 +646,17 @@ async function doctorCommand(names: string[]): Promise<void> {
 }
 
 /** Every setting's value and where it came from: a default, the config file, or an environment variable. */
-async function configCommand(options: string[]): Promise<void> {
-  rejectOptions(options);
+async function configCommand(): Promise<void> {
   const loaded = loadUserConfig();
   const value = (key: (typeof SETTINGS)[number]): string => {
     const found = key.split(".").reduce<unknown>((node, part) => (node as Record<string, unknown>)[part], loaded.values);
     return Array.isArray(found) ? (found.length > 0 ? found.join(", ") : "[]") : found === null ? "none" : String(found);
   };
   stdout.write(`Config file: ${loaded.file}${loaded.exists ? "" : " (not found; using defaults)"}\n\n`);
-  stdout.write(`${table(["setting", "value", "source"], SETTINGS.map((key) => [key, value(key), loaded.sources[key]!]))}\n`);
+  stdout.write(`${table(["setting", "value", "source"], SETTINGS.map((key) => [key, value(key), loaded.sources[key]!]), {
+    flex: 1,
+    style: (cell, _row, column) => column === 0 ? paint("cyan", cell) : column === 2 && cell !== "default" ? paint("yellow", cell) : column === 2 ? paint("dim", cell) : cell,
+  })}\n`);
 }
 
 /**
@@ -292,8 +666,8 @@ async function configCommand(options: string[]): Promise<void> {
  */
 async function pruneAfterArchive(runId: string): Promise<void> {
   try {
-    const { count, bytes } = await pruneOldArchivedRuns(runId);
-    if (count > 0) stdout.write(`Pruned ${count} archived ${count === 1 ? "run" : "runs"} older than ${AUTO_PRUNE_MIN_AGE_DAYS} days, ${formatBytes(bytes)} freed.\n`);
+    const { count, bytes } = await pruneOldRuns(runId);
+    if (count > 0) stdout.write(`Pruned ${count} ${count === 1 ? "run" : "runs"}, archived or never finished, older than ${AUTO_PRUNE_MIN_AGE_DAYS} days; ${formatBytes(bytes)} freed.\n`);
   } catch (error) {
     process.stderr.write(`crucible: pruning old runs failed: ${errorMessage(error)}\n`);
   }
@@ -303,15 +677,11 @@ async function pruneAfterArchive(runId: string): Promise<void> {
  * Sweeping up after archiving: a dry run prints what would go, --yes removes
  * it. Runs the archive does not hold are kept unless --older-than asks for them.
  */
-async function pruneCommand(options: string[]): Promise<void> {
-  const remove = options.includes("--yes");
-  const rest = options.filter((option) => option !== "--yes");
+async function pruneCommand(_args: string[], flags: Flags): Promise<void> {
   let olderThanDays: number | undefined;
-  if (rest.length > 0) {
-    if (rest[0] !== "--older-than") rejectOptions(rest);
-    const days = Number(rest[1]);
-    if (!Number.isFinite(days) || days < 0) throw new UserError("--older-than requires a number of days");
-    rejectOptions(rest.slice(2));
+  if (flags.has("--older-than")) {
+    const days = Number(flags.get("--older-than"));
+    if (!Number.isFinite(days) || days < 0) throw new UserError("--older-than needs a number of days.");
     olderThanDays = days;
   }
   const candidates = await pruneCandidates(olderThanDays);
@@ -320,9 +690,11 @@ async function pruneCommand(options: string[]): Promise<void> {
     return;
   }
   const total = candidates.reduce((sum, candidate) => sum + candidate.bytes, 0);
-  if (!remove) {
+  if (!flags.has("--yes")) {
     stdout.write(`${table(["run", "created", "state", "archived", "size"], candidates.map((candidate) =>
-      [candidate.runId, candidate.createdAt.slice(0, 10), candidate.state, candidate.archived ? "yes" : "no", formatBytes(candidate.bytes)]))}\n`);
+      [candidate.runId, candidate.createdAt.slice(0, 10), candidate.state, candidate.archived ? "yes" : "no", formatBytes(candidate.bytes)]), {
+      style: (cell, _row, column) => column === 0 ? paint("cyan", cell) : column === 3 && cell === "no" ? paint("yellow", cell) : cell,
+    })}\n`);
     stdout.write(`${candidates.length} runs, ${formatBytes(total)} would be freed. Re-run with --yes to remove them.\n`);
     return;
   }
@@ -330,7 +702,7 @@ async function pruneCommand(options: string[]): Promise<void> {
     await pruneRun(candidate);
     stdout.write(`Removed ${candidate.runId} (${formatBytes(candidate.bytes)})\n`);
   }
-  stdout.write(`Pruned ${candidates.length} runs, ${formatBytes(total)} freed.\n`);
+  stdout.write(`${done(`Pruned ${candidates.length} runs, ${formatBytes(total)} freed.`)}\n`);
 }
 
 /** What a capture produced, in one line: how many pages per arm, or why none. */
@@ -340,22 +712,18 @@ function describeCapture(index: ShotIndex): string {
   return `Captured pages: ${counted}`;
 }
 
-async function confirmCleanup(): Promise<boolean> {
-  if (!stdin.isTTY) throw new UserError("Cleanup requires an interactive confirmation or --yes");
+async function confirm(question: string, action: string): Promise<boolean> {
+  if (!stdin.isTTY) throw new UserError(`${action} needs an interactive confirmation or --yes.`);
   const prompt = createInterface({ input: stdin, output: stdout });
   try {
-    return (await prompt.question("Remove this temporary workspace? [y/N] ")).trim().toLocaleLowerCase() === "y";
+    return (await prompt.question(`${question} [y/N] `)).trim().toLocaleLowerCase() === "y";
   } finally {
     prompt.close();
   }
 }
 
-function rejectOptions(options: string[]): void {
-  if (options.length > 0) throw new UserError(`Unknown option: ${options[0]}`);
-}
-
 main(process.argv.slice(2)).catch((error) => {
-  const exitCode = error instanceof UserError ? error.exitCode : 1;
-  process.stderr.write(`crucible: ${errorMessage(error)}\n`);
-  process.exitCode = exitCode;
+  printError(errorMessage(error), error instanceof UserError ? error.hint : undefined);
+  process.exitCode = error instanceof UserError ? error.exitCode : 1;
 });
+

@@ -1,27 +1,37 @@
-import { watch } from "node:fs";
+import { watch as fsWatch } from "node:fs";
 import { join } from "node:path";
 import { armChanges } from "./baseline.js";
 import { processMatches } from "./agent.js";
 import { guestSlots } from "./harbor.js";
-import { agentHealth, elapsedMs, runActive } from "./health.js";
+import { agentHealth, elapsedMs, runActive, runDriven } from "./health.js";
+import { pathsConfig } from "./paths.js";
+import { loadRun } from "./run.js";
 import { readRunState } from "./state.js";
-import type { ProducerStatus, ResolvedRun, RunView } from "./types.js";
+import { scanRuns } from "./store.js";
+import { bar, columns, duration, paint, rule, since, table, tty, wrap } from "./term.js";
+import type { PathsConfig, ProducerStatus, ResolvedRun, RunView } from "./types.js";
 
-export async function renderStatus(run: ResolvedRun, slots: Slots = guestSlots()): Promise<string> {
+export async function renderStatus(run: ResolvedRun, slots: Slots = guestSlots(), { slots: withSlots = true } = {}): Promise<string> {
   const view = await readRunState(run.runDir);
   const budget = run.config.producer.timeoutMs;
   const place = slotOf(run, slots);
-  const rows = await Promise.all(Object.entries(view.producers).map(async ([id, producer]) => {
-    const changed = await changedFiles(run, id);
-    const budgetCell = producer.startedAt ? `${duration(elapsedMs(producer))} / ${duration(budget)}` : "—";
-    return [id, liveStatus(producer, budget, place(id)), budgetCell, since(producer.lastActivityAt), String(producer.toolCalls), String(changed)];
-  }));
+  const row = (id: string, agent: ProducerStatus, timeoutMs: number, slot: "waiting" | "up" | null, changed: string) => [
+    id,
+    liveStatus(agent, timeoutMs, slot),
+    agent.startedAt ? `${duration(elapsedMs(agent))} / ${duration(timeoutMs)}` : "—",
+    since(agent.lastActivityAt),
+    String(agent.toolCalls),
+    changed,
+  ];
+  const rows = await Promise.all(Object.entries(view.producers).map(async ([id, producer]) =>
+    row(id, producer, budget, place(id), String(await changedFiles(run, id)))));
+  // Budgets, kept beside the rows so a terminal can draw each as a bar.
+  const fractions = Object.values(view.producers).map((producer) => producer.startedAt ? elapsedMs(producer) / budget : null);
   // A run with no judge never grows a judge row; one that has a judge grows it
   // with the first `crucible judge`.
   if (view.judge && run.config.judge) {
-    const judgeBudget = run.config.judge.timeoutMs;
-    const budgetCell = view.judge.startedAt ? `${duration(elapsedMs(view.judge))} / ${duration(judgeBudget)}` : "—";
-    rows.push(["judge", liveStatus(view.judge, judgeBudget, place(JUDGE)), budgetCell, since(view.judge.lastActivityAt), String(view.judge.toolCalls), "—"]);
+    rows.push(row("judge", view.judge, run.config.judge.timeoutMs, place(JUDGE), "—"));
+    fractions.push(view.judge.startedAt ? elapsedMs(view.judge) / run.config.judge.timeoutMs : null);
   }
   const errors = [...Object.entries(view.producers), ...(view.judge ? [["judge", view.judge] as const] : [])]
     .filter(([, agent]) => agent.error)
@@ -32,14 +42,42 @@ export async function renderStatus(run: ResolvedRun, slots: Slots = guestSlots()
     : view.state === "running" && !view.runner && !runActive(view)
       ? [`No agent is at work: the runner was interrupted. Mark the run stopped with crucible stop ${run.runId}, then start it again.`]
       : [];
-  const showSlots = runActive(view) && slots.running.length + slots.waiting.length > 0;
+  const showSlots = withSlots && runActive(view) && slots.running.length + slots.waiting.length > 0;
+  const state = dead ? "dead" : view.state;
+  // In a terminal, each agent's budget also shows as a bar of how much it has used.
+  const headers = ["agent", "state", "elapsed / budget", ...(tty() ? [""] : []), "last activity", "tools", "changed"];
+  const cells = tty() ? rows.map((cells, index) => [...cells.slice(0, 3), fractions[index] == null ? "" : bar(fractions[index]!, 10), ...cells.slice(3)]) : rows;
+  const agents = table(headers, cells, {
+    flex: 1,
+    style: (cell, _index, column) => column === 0 ? paint("bold", cell)
+      : column === 1 ? paint(stateColour(cell), cell)
+      : column === 3 ? paint("cyan", cell.replace(/░+$/, "")) + paint("dim", cell.match(/░+$/)?.[0] ?? "")
+      : cell,
+  });
+  const width = Math.min(columns(), 100);
   return [
-    `${run.runId}  ${dead ? "dead" : view.state}`,
-    table(["agent", "state", "elapsed / budget", "last activity", "tools", "changed"], rows),
-    ...(errors.length > 0 ? [errors.join("\n")] : []),
-    ...interrupted,
+    tty()
+      ? `${rule(run.config.name)}\n${paint(["bold", runColour(state)], state)}  ${paint("dim", `${run.runId} · started ${since(view.createdAt)}`)}`
+      : `${run.runId}  ${state}  ${run.config.name}`,
+    agents,
+    ...(errors.length > 0 ? [errors.map((error) => paint("red", tty() ? wrap(error, width) : error)).join("\n")] : []),
+    ...interrupted.map((text) => paint("red", tty() ? wrap(text, width) : text)),
     ...(showSlots ? [renderSlots(slots)] : []),
   ].join("\n\n");
+}
+
+/** The colour of an agent's state: green at work, yellow when worth a look, red when it needs a hand. */
+function stateColour(state: string): "green" | "yellow" | "red" | "dim" | "reset" {
+  if (/^(running|preparing guest)$/.test(state)) return "green";
+  if (/quiet|near timeout|waiting|relaunching|timed out/.test(state)) return "yellow";
+  if (/failed|stalled|stopped/.test(state)) return "red";
+  return state === "complete" ? "dim" : "reset";
+}
+
+function runColour(state: string): "green" | "yellow" | "red" | "reset" {
+  if (state === "running") return "green";
+  if (/failed|dead|stopped/.test(state)) return "red";
+  return /produced|judged/.test(state) ? "yellow" : "reset";
 }
 
 export async function statusJson(run: ResolvedRun, slots: Slots = guestSlots()): Promise<string> {
@@ -84,28 +122,110 @@ function renderSlots(slots: Slots): string {
   return [`Guest slots on this Mac: ${slots.running.length}${capacity} in use, ${slots.waiting.length} waiting`, table(["guest", "state", "since"], rows)].join("\n");
 }
 
-export async function watchStatus(run: ResolvedRun): Promise<void> {
-  const print = async () => {
-    process.stdout.write(`\u001b[2J\u001b[H${await renderStatus(run)}\n`);
+/**
+ * Every run with an agent at work, each as `crucible status <run-id>` shows it,
+ * with the guest slots once at the end: what `crucible status` alone shows.
+ */
+export async function renderBoard(slots: Slots = guestSlots(), paths: PathsConfig = pathsConfig()): Promise<string> {
+  const runs = await activeRuns(paths);
+  if (runs.length === 0) {
+    const hint = "crucible list shows recent runs and results.";
+    return tty() ? `${paint("dim", "Nothing is running.")}  ${paint("dim", hint)}` : `Nothing is running. ${hint}`;
+  }
+  const views = await Promise.all(runs.map((run) => renderStatus(run, slots, { slots: false })));
+  const showSlots = slots.running.length + slots.waiting.length > 0;
+  return [...views, ...(showSlots ? [renderSlots(slots)] : [])].join("\n\n");
+}
+
+/** The same as JSON: one entry per run at work. */
+export async function boardJson(slots: Slots = guestSlots(), paths: PathsConfig = pathsConfig()): Promise<string> {
+  const runs = await activeRuns(paths);
+  return JSON.stringify(await Promise.all(runs.map(async (run) => JSON.parse(await statusJson(run, slots)) as unknown)), null, 2);
+}
+
+/** Runs something is still driving, oldest first. */
+export async function activeRuns(paths: PathsConfig = pathsConfig()): Promise<ResolvedRun[]> {
+  const { inFlight, unfinished } = scanRuns(paths.runRoot);
+  const between = await Promise.all(unfinished.map(async (live) => await runDriven(await readRunState(live.path)) ? live : null));
+  const ids = [...inFlight, ...between.filter((live) => live !== null)].map((live) => live.runId).sort();
+  const runs = await Promise.all(ids.map((runId) => loadRun(runId, paths).catch(() => null)));
+  return runs.filter((run): run is ResolvedRun => run !== null);
+}
+
+/**
+ * Redraws `render` until `finished` says nothing is left to watch, on every
+ * change to a run's state and every two seconds. A terminal sees one frame
+ * redrawn in place, which stays on screen when the watch ends with a bell; a
+ * pipe gets each changed frame in turn.
+ */
+export async function watch(render: () => Promise<string>, finished: () => Promise<boolean>, files: string[]): Promise<void> {
+  const out = process.stdout;
+  let last = "";
+  const draw = async (final = false) => {
+    const frame = await render();
+    if (!tty()) {
+      if (frame !== last) out.write(`${last ? "\n" : ""}${frame}\n`);
+    } else {
+      const footer = paint("dim", final ? `Finished · ${new Date().toLocaleTimeString()}` : `Updated ${new Date().toLocaleTimeString()} · Ctrl-C to stop watching; the run carries on`);
+      // A frame taller than the window would scroll on every redraw, so it is cut to fit.
+      const room = Math.max(5, (out.rows || 40) - 3);
+      const lines = frame.split("\n");
+      const shown = lines.length > room ? [...lines.slice(0, room - 1), paint("dim", `… ${lines.length - room + 1} more lines; widen or heighten the window to see them`)] : lines;
+      // Home, each line cleared to its end, then everything below cleared: no flicker.
+      out.write(`\u001b[H${[...shown, "", footer].map((line) => `${line}\u001b[K`).join("\n")}\n\u001b[J`);
+    }
+    last = frame;
   };
-  const finished = async () => !runActive(await readRunState(run.runDir));
-  await print();
-  if (await finished()) return;
-  await new Promise<void>((resolve, reject) => {
-    const watcher = watch(join(run.runDir, "state.json"), { persistent: true }, () => {
-      void print().then(async () => {
-        if (await finished()) finish();
-      }).catch(reject);
+  if (tty()) out.write("\u001b[?25l\u001b[2J");
+  try {
+    if (await finished()) {
+      await draw(true);
+      return;
+    }
+    await draw();
+    await new Promise<void>((resolve, reject) => {
+      const watchers = files.map((file) => fsWatch(file, { persistent: true }, () => void tick()));
+      const timer = setInterval(() => void tick(), 2_000);
+      let busy = false;
+      const tick = async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          if (await finished()) {
+            await draw(true);
+            if (tty()) out.write("\u0007");
+            stop();
+          } else await draw();
+        } catch (error) {
+          stop();
+          reject(error);
+        } finally {
+          busy = false;
+        }
+      };
+      const stop = () => {
+        clearInterval(timer);
+        for (const watcher of watchers) watcher.close();
+        process.off("SIGINT", stop);
+        process.off("SIGTERM", stop);
+        resolve();
+      };
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
     });
-    const timer = setInterval(() => {
-      void print().then(async () => {
-        if (await finished()) finish();
-      }).catch(reject);
-    }, 2_000);
-    const finish = () => { clearInterval(timer); watcher.close(); resolve(); };
-    process.once("SIGINT", finish);
-    process.once("SIGTERM", finish);
-  });
+  } finally {
+    if (tty()) out.write("\u001b[?25h");
+  }
+}
+
+/** Follows one run until no agent of it is at work. */
+export async function watchStatus(run: ResolvedRun): Promise<void> {
+  await watch(() => renderStatus(run), async () => !await runDriven(await readRunState(run.runDir)), [join(run.runDir, "state.json")]);
+}
+
+/** Follows every run at work until none is. A run that starts meanwhile joins at the next redraw. */
+export async function watchBoard(): Promise<void> {
+  await watch(() => renderBoard(), async () => (await activeRuns()).length === 0, []);
 }
 
 function progress(agent: ProducerStatus, timeoutMs: number, slot: "waiting" | "up" | null) {
@@ -137,20 +257,4 @@ async function changedFiles(run: ResolvedRun, id: string): Promise<number> {
   } catch {
     return 0;
   }
-}
-
-function since(value: string | undefined): string {
-  return value ? `${duration(Date.now() - Date.parse(value))} ago` : "—";
-}
-
-function duration(milliseconds: number): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  return minutes < 60 ? `${minutes}m ${seconds % 60}s` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-}
-
-export function table(headers: string[], rows: string[][]): string {
-  const widths = headers.map((header, index) => Math.max(header.length, ...rows.map((row) => row[index]?.length ?? 0)));
-  return [headers, ...rows].map((row) => row.map((cell, index) => cell.padEnd(widths[index]!)).join("  ").trimEnd()).join("\n");
 }

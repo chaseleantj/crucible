@@ -15,6 +15,11 @@ The first public release.
 - A guest that will not stop is killed instead, and a guest that cannot be cleaned up no longer ends the runner. `crucible status` calls a running run whose runner process has died `dead`.
 - A screenshot index entry without `artifact` is a label, not a path: archiving no longer fails on a label such as "Viewer – first photo (46.jpg)".
 - When the provider's connection breaks mid-reply, the credential broker breaks the agent's connection too, instead of ending the reply cleanly. A cut-short compressed reply used to stop Claude Code with "ZlibError fetching"; it now sees a lost connection and retries.
+- The CLI reads like a tool for people as well as agents. In a terminal its output is coloured and fits the window; in a pipe it stays plain. Each command has a help page (`crucible help <command>` or `-h`), and a mistyped command or option suggests the one meant and exits 2. A run is named by any unique start of its ID, such as `1c62`.
+- `crucible` alone lists the runs at work, the runs not archived, and the 12 newest results with their outcomes; `list` takes a filter word and `--all`.
+- `crucible status` with no run shows every run at work, and `--watch` redraws in place, with a bar of each agent's budget, and rings when the work is done.
+- The prune after a run, and `crucible prune`, also take runs that never finished — prepared, produced, failed, or stopped — once they are more than 7 days old. A run something still drives is never pruned.
+- New commands: `result` prints a result in the terminal, `show` opens a report or serves one arm's output live, `logs` prints a detached run's log, and `delete` deletes runs, archive entry and run record both.
 - Runtime setup pins Harbor and builds the guest image. `sandbox: false` and host `nodeModules` sharing now give explicit migration errors.
 
 - `crucible run` prepares, produces, judges, reports, and archives an experiment in one command. Each step also has its own command.

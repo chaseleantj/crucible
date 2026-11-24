@@ -33,7 +33,7 @@ Check `crucible status <run-id> --json` every few minutes. Stay quiet while ever
 - an agent is `near timeout` (say how much time is left and whether files are still changing);
 - all producers finish, with their elapsed times.
 
-If the user asks how it is going, answer from `--json`, not from memory. If an arm fails or is stopped, `crucible start <run-id> --detach` relaunches it from the frozen inputs. Detach `crucible judge <run-id>` the same way. Use `crucible stop <run-id>` rather than killing processes; it stops the judge as well as producers. If the user wants to watch themselves, `crucible ui` serves a local dashboard.
+If the user asks how it is going, answer from `--json`, not from memory. If an arm fails or is stopped, `crucible start <run-id> --detach` relaunches it from the frozen inputs. Detach `crucible judge <run-id>` the same way. Use `crucible stop <run-id>` rather than killing processes; it stops the judge as well as producers. If the user wants to watch themselves, point them to `crucible status --watch`, and once it finishes to `crucible result <run-id>` and `crucible show <run-id> [arm]`.
 
 ## Report the result
 

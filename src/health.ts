@@ -1,4 +1,4 @@
-import { processExists } from "./agent.js";
+import { processExists, processMatches } from "./agent.js";
 import type { ProducerStatus, RunState, RunView } from "./types.js";
 
 /**
@@ -33,6 +33,16 @@ export function agentActive(agent: ProducerStatus, runState: RunState): boolean 
 /** Any producer or the judge is active; a run that is must not be deleted, pruned, or called finished. */
 export function runActive(view: RunView): boolean {
   return [...Object.values(view.producers), ...(view.judge ? [view.judge] : [])].some((agent) => agentActive(agent, view.state));
+}
+
+/**
+ * Something is still driving the run: an agent at work, or the process that
+ * runs it, alive between agents while it packages the judge's inputs, boots
+ * its guest, reports, or archives. Such a run is in progress: status keeps
+ * watching it and prune leaves it alone.
+ */
+export async function runDriven(view: RunView): Promise<boolean> {
+  return runActive(view) || (!!view.runner && await processMatches(view.runner.pid, view.runner.processStartedAt));
 }
 
 /** How a running agent is doing: whether it is still worth waiting for. */
