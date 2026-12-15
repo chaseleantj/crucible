@@ -17,7 +17,7 @@ import worker
 class PoolTests(unittest.IsolatedAsyncioTestCase):
     async def test_capacity_applies_across_sessions_and_queue_cancellation(self):
         with tempfile.TemporaryDirectory() as root:
-            slots = [worker.Slot(Path(root)) for _ in range(3)]
+            slots = [worker.Slot(Path(root), settle=0) for _ in range(3)]
             await slots[0].acquire(2, "crucible-" + "a" * 32)
             await slots[1].acquire(2, "crucible-" + "b" * 32)
             queued = asyncio.create_task(slots[2].acquire(2, "crucible-" + "c" * 32))
@@ -32,7 +32,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_capacity_cannot_expand_while_another_session_owns_a_slot(self):
         with tempfile.TemporaryDirectory() as root:
-            first, second = worker.Slot(Path(root)), worker.Slot(Path(root))
+            first, second = worker.Slot(Path(root), settle=0), worker.Slot(Path(root), settle=0)
             await first.acquire(1, "crucible-" + "a" * 32)
             try:
                 with self.assertRaisesRegex(RuntimeError, "cannot change"):
@@ -42,11 +42,11 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_owned_vm_removed_before_reusing_its_slot(self):
         with tempfile.TemporaryDirectory() as root:
-            old = worker.Slot(Path(root))
+            old = worker.Slot(Path(root), settle=0)
             name = "crucible-" + "a" * 32
             await old.acquire(1, name)
             old.release(False)
-            replacement = worker.Slot(Path(root))
+            replacement = worker.Slot(Path(root), settle=0)
             with patch.object(worker, "remove_owned", new_callable=AsyncMock) as remove:
                 await replacement.acquire(1, "crucible-" + "b" * 32)
                 remove.assert_awaited_once_with(name)
@@ -54,7 +54,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_waiting_guest_leaves_a_ticket_until_it_gets_a_slot(self):
         with tempfile.TemporaryDirectory() as root:
-            first, second = worker.Slot(Path(root)), worker.Slot(Path(root))
+            first, second = worker.Slot(Path(root), settle=0), worker.Slot(Path(root), settle=0)
             await first.acquire(1, "crucible-" + "a" * 32, "ab-1/p-a")
             self.assertEqual(json.loads((Path(root) / "slot-0.json").read_text())["label"], "ab-1/p-a")
             (Path(root) / "waiting-crucible-dead.json").write_text(json.dumps({"name": "dead", "pid": subprocess.run(["true"]).returncode or 999999}))
@@ -67,6 +67,46 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(queued, 3)
             self.assertEqual(list(Path(root).glob("waiting-*.json")), [])
             second.release(True)
+
+    async def test_a_free_slot_goes_to_the_highest_priority_then_to_the_longest_wait(self):
+        with tempfile.TemporaryDirectory() as root:
+            holder = worker.Slot(Path(root), settle=0)
+            await holder.acquire(1, "crucible-" + "0" * 32)
+            order = []
+
+            async def guest(digit, priority):
+                slot = worker.Slot(Path(root), settle=0)
+                await slot.acquire(1, "crucible-" + digit * 32, priority=priority)
+                order.append(digit)
+                slot.release(True)
+
+            guests = []
+            for digit, priority in [("f", 5), ("a", 5), ("b", 40), ("c", 99)]:
+                guests.append(asyncio.create_task(guest(digit, priority)))
+                await asyncio.sleep(0.01)
+            holder.release(True)
+            await asyncio.wait_for(asyncio.gather(*guests), 10)
+            self.assertEqual(order, ["c", "b", "f", "a"])
+
+    async def test_guests_that_arrive_together_queue_before_any_takes_a_slot(self):
+        with tempfile.TemporaryDirectory() as root:
+            short, long = (worker.Slot(Path(root), settle=0.3) for _ in range(2))
+            first = asyncio.create_task(short.acquire(1, "crucible-" + "a" * 32, priority=1))
+            await asyncio.sleep(0.1)
+            await asyncio.wait_for(long.acquire(1, "crucible-" + "b" * 32, priority=2), 3)
+            self.assertFalse(first.done())
+            long.release(True)
+            await asyncio.wait_for(first, 3)
+            short.release(True)
+
+    async def test_a_dead_workers_ticket_does_not_hold_the_queue_even_if_its_pid_is_reused(self):
+        with tempfile.TemporaryDirectory() as root:
+            ticket = Path(root) / "waiting-crucible-dead.json"
+            ticket.write_text(json.dumps({"name": "dead", "pid": os.getpid(), "priority": 99, "since": 0}))
+            slot = worker.Slot(Path(root), settle=0)
+            await asyncio.wait_for(slot.acquire(1, "crucible-" + "a" * 32), 3)
+            self.assertFalse(ticket.exists())
+            slot.release(True)
 
     async def test_refuses_unowned_cleanup_names(self):
         with self.assertRaisesRegex(ValueError, "Invalid owned"):

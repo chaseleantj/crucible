@@ -20,7 +20,7 @@ export const MAX_ARMS = 10;
 /** One arm is a rubric score with nothing to compare it against, which is still a result. */
 export const MIN_ARMS = 1;
 const TOP_LEVEL_KEYS = new Set(["name", "series", "arms", "source", "task", "producer", "skills", "subagents", "runtime", "sandbox", "judge", "archive", "cleanup"]);
-const ARM_KEYS = new Set(["label", "candidate", "producer", "environment", "reuse", "task", "inputs"]);
+const ARM_KEYS = new Set(["label", "candidate", "producer", "environment", "reuse", "task", "inputs", "estimate"]);
 const DEFAULT_RUNTIME: RuntimeConfig = { concurrency: 2, cpus: 2, memoryMb: 4096 };
 /** What a judge block may set; the producer block adds the overrides an arm can also carry. */
 const JUDGE_KEYS = new Set(["agent", "model", "effort", "timeout", "rubric", "references"]);
@@ -230,8 +230,8 @@ function parseArm(value: ObjectValue, label: string, baseDir: string): Unlabelle
   const unknown = Object.keys(value).filter((key) => !ARM_KEYS.has(key));
   if (unknown.length > 0) throw new UserError(`${label} may only set ${[...ARM_KEYS].join(", ")}, not ${unknown.join(", ")}`);
   if (value.reuse !== undefined) {
-    if (["candidate", "producer", "environment", "task", "inputs"].some((key) => value[key] !== undefined)) {
-      throw new UserError(`${label}.reuse cannot be combined with candidate, producer, environment, task, or inputs`);
+    if (["candidate", "producer", "environment", "task", "inputs", "estimate"].some((key) => value[key] !== undefined)) {
+      throw new UserError(`${label}.reuse cannot be combined with candidate, producer, environment, task, inputs, or estimate`);
     }
     const reuse = requireObject(value.reuse, `${label}.reuse`);
     if (Object.keys(reuse).some((key) => key !== "run" && key !== "arm")) throw new UserError(`${label}.reuse may only set run and arm`);
@@ -249,6 +249,7 @@ function parseArm(value: ObjectValue, label: string, baseDir: string): Unlabelle
   const environment = parseEnvironmentName(value.environment, `${label}.environment`);
   const task = optionalString(value.task, `${label}.task`);
   const inputs = parseInputs(value.inputs, `${label}.inputs`, baseDir);
+  const estimate = optionalString(value.estimate, `${label}.estimate`);
   return {
     ...(value.label !== undefined ? { label: requireString(value.label, `${label}.label`) } : {}),
     ...(value.candidate === undefined ? {} : {
@@ -262,6 +263,7 @@ function parseArm(value: ObjectValue, label: string, baseDir: string): Unlabelle
     ...(environment ? { environment } : {}),
     ...(task ? { task } : {}),
     ...(value.inputs !== undefined ? { inputs } : {}),
+    ...(estimate ? { estimateMs: parseDuration(estimate, `${label}.estimate`) } : {}),
   };
 }
 

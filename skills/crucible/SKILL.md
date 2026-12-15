@@ -15,6 +15,7 @@ The documentation sits next to the `crucible` executable, in `dirname "$(readlin
 2. Run `crucible config` to see the user's defaults (skills root, shared folders, exclusions, storage roots). An experiment only states what differs.
 3. Run `crucible init <path>` to write a starter experiment file, then edit it for the user's question:
    - The arms. The first is the one the others are compared against. Vary one thing per arm: a candidate skill, a `producer` override (model, effort, or agent), an `environment`, or a tool (`settings`, `env`, `setup`, `mcpServers`).
+   - An `estimate` per arm, such as `40m`, when there are more arms than `runtime.concurrency` or another run is at work. Longer arms start first. Base it on earlier runs of similar arms when there are any.
    - An explicit `source.include` allowlist.
    - The same agent, model, effort, and timeout for every arm, unless that is the variable. An arm that changes agent also sets a model and effort that agent accepts.
    - A rubric written before any producer starts, and a judge. Use `judge: none` only when the user wants to see the outputs without a ranking.

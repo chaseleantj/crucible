@@ -70,6 +70,8 @@ export interface ArmConfig {
   producer?: ArmOverride;
   /** This arm's own skill environment; absent means `skills.environment`. */
   environment?: SkillEnvironment;
+  /** How long this arm is expected to work. Only orders the guest queue, longest first. */
+  estimateMs?: number;
 }
 
 export interface SkillsConfig {

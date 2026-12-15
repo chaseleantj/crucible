@@ -236,13 +236,25 @@ export async function keepAwake(): Promise<void> {
   awake = true;
 }
 
+/** Where an arm without an estimate stands in the queue. */
+const DEFAULT_ESTIMATE_MS = 30 * 60_000;
+
+/**
+ * Longest first, so no long arm is left to run alone at the end. A judge goes
+ * ahead of every producer: its run has only the verdict left.
+ */
+export function queuePriority(run: Pick<ResolvedRun, "config" | "assignment">, id: string): number {
+  if (id.startsWith("j-")) return Number.MAX_SAFE_INTEGER;
+  return armFor(run.config, run.assignment.arms[id]!).estimateMs ?? DEFAULT_ESTIMATE_MS;
+}
+
 /** Register the worker before it queues or boots so stop also cancels startup. */
 export async function openAgentSession(run: ResolvedRun, id: string, directory: string, agent: AgentName): Promise<HarborSession> {
   const runtime = runtimeFor(run.config);
   const requestedAt = new Date().toISOString();
   const update = (patch: Partial<ProducerStatus>) => id.startsWith("j-") ? updateJudge(run.runDir, patch) : updateProducer(run.runDir, id, patch);
   const session = await openHarbor({
-    workspace: directory, cpus: runtime.cpus, memoryMb: runtime.memoryMb, maxConcurrent: runtime.concurrency, label: `${run.runId}/${id}`,
+    workspace: directory, cpus: runtime.cpus, memoryMb: runtime.memoryMb, maxConcurrent: runtime.concurrency, label: `${run.runId}/${id}`, priority: queuePriority(run, id),
     onStarted: async ({ pid }) => {
       const processStartedAt = await processStartTime(pid);
       await update({ state: "running", pid, ...(processStartedAt ? { processStartedAt } : {}) });

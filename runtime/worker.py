@@ -24,6 +24,8 @@ CLEANUP_SECONDS = 20
 OUTPUT_READ_TIMEOUT_SECONDS = 30
 OUTPUT_READ_ATTEMPTS = 3
 OUTPUT_READ_RETRY_SECONDS = 1
+# Lets every arm of a run that just started join the queue before any of them takes a slot.
+QUEUE_SETTLE_SECONDS = 1
 OWNED_NAME = re.compile(r"^crucible-[a-f0-9]{32}$")
 
 
@@ -86,29 +88,44 @@ def write_json(path, value):
 
 
 class Slot:
-    def __init__(self, state=STATE):
+    def __init__(self, state=STATE, settle=QUEUE_SETTLE_SECONDS):
         self.state = state
+        self.settle = settle
         self.handle = None
         self.record = None
 
-    async def acquire(self, capacity, name, label=""):
+    async def acquire(self, capacity, name, label="", priority=0):
+        """Waits for a slot; a free one goes to the highest priority waiting, then to whoever waited longest."""
         if not isinstance(capacity, int) or capacity < 1:
             raise ValueError("Concurrency must be a positive integer")
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # While it waits, a guest leaves a ticket so `crucible status` can say so.
-        for stale in self.state.glob("waiting-*.json"):
-            try:
-                os.kill(json.loads(stale.read_text())["pid"], 0)
-            except ProcessLookupError:
-                stale.unlink(missing_ok=True)
-            except (OSError, ValueError, KeyError):
-                pass
         ticket = self.state / f"waiting-{name}.json"
-        write_json(ticket, {"name": name, "pid": os.getpid(), "label": label, "since": time.time()})
+        # Locked before it appears under its name, so no other worker can take it for a dead one's.
+        temporary = ticket.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"name": name, "pid": os.getpid(), "label": label, "priority": priority, "since": time.time()}))
+        handle = try_lock(temporary)
+        temporary.replace(ticket)
         try:
+            await asyncio.sleep(self.settle)
             await self.wait_for_slot(capacity, name, label)
         finally:
             ticket.unlink(missing_ok=True)
+            handle.close()
+
+    def next_in_line(self):
+        """The waiting guest the next slot belongs to. Sweeps tickets whose worker died, which its lock tells."""
+        waiting = []
+        for path in self.state.glob("waiting-*.json"):
+            try:
+                handle = try_lock(path)
+                if handle is None:
+                    waiting.append(json.loads(path.read_text()))
+                else:
+                    path.unlink(missing_ok=True)
+                    handle.close()
+            except FileNotFoundError:
+                pass  # It got its slot or gave up in between.
+        return min(waiting, key=lambda ticket: (-ticket["priority"], ticket["since"], ticket["name"]))["name"]
 
     async def wait_for_slot(self, capacity, name, label):
         while True:
@@ -137,8 +154,9 @@ class Slot:
                             await remove_owned(json.loads(record.read_text())["name"])
                             record.unlink()
                 write_json(config, capacity)
+                turn = self.next_in_line() == name
                 for index, handle in available:
-                    if index >= capacity:
+                    if index >= capacity or not turn:
                         continue
                     record = self.state / f"slot-{index}.json"
                     if record.exists():
@@ -332,7 +350,7 @@ class Worker:
         AppleContainerEnvironment.preflight()
         self.workspace = Path(request["workspace"]).resolve(strict=True)
         validate_upload(self.workspace)
-        await self.slot.acquire(request["maxConcurrent"], self.name, request.get("label", ""))
+        await self.slot.acquire(request["maxConcurrent"], self.name, request.get("label", ""), request["priority"])
         return await asyncio.wait_for(self.boot(request), 600)
 
     async def boot(self, request):

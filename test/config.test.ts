@@ -172,6 +172,10 @@ test("arms may run different agents: labels, per-arm checks, and the agent each 
   assert.deepEqual(config.arms.map((arm) => arm.label), ["opus", "codex-gpt-6-sol-high"]);
   assert.deepEqual(config.arms.map((arm) => producerFor(config.producer, arm).agent), ["claude", "codex"]);
   assert.equal(producerFor(config.producer, config.arms[1]!).model, "gpt-6-sol");
+  const estimated = await load("[{label: quick, estimate: 5m}, {label: unknown}]");
+  assert.deepEqual(estimated.arms.map((arm) => arm.estimateMs), [300_000, undefined]);
+  await assert.rejects(load("[{estimate: soon}]"), /arms\[0\]\.estimate must use ms, s, m, or h/);
+  await assert.rejects(load("[{reuse: {run: ab-12345678, arm: old}, estimate: 5m}]"), /cannot be combined/);
 
   await assert.rejects(load("[{}, {producer: {agent: gemini}}]"), /arms\[1\]\.producer\.agent must be one of/);
   await assert.rejects(load("[{}, {producer: {agent: cursor, mcpServers: {tool: {command: /bin/true}}}}]"), /mcpServers supports claude and codex/);

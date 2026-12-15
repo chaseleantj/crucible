@@ -9,7 +9,7 @@
 | Producer timeout | 120 minutes | Per producer |
 | Judge timeout | 30 minutes | Per judge |
 
-A ten-arm experiment still runs at most two arms at once with these defaults. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. Guests are deleted after output collection. While a run is at work, `crucible status` lists the guests holding a slot and those waiting for one; a producer still waiting reads `waiting for a guest slot`. Queue, boot, and setup time are excluded from reported agent time.
+A ten-arm experiment still runs at most two arms at once with these defaults. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. A free slot goes to a waiting judge first, then to the waiting arm with the longest [`estimate`](experiments.md#estimates), across every run on the Mac. Guests are deleted after output collection. While a run is at work, `crucible status` lists the guests holding a slot and those waiting for one, in the order they get it; a producer still waiting reads `waiting for a guest slot`. Queue, boot, and setup time are excluded from reported agent time.
 
 Set resources in the **experiment YAML**, independently of the number of arms:
 

@@ -10,6 +10,7 @@ The first public release.
 - `run`, `start`, and `judge` take `--detach`. The command continues in the background, in its own session, and writes its output to `runner.log` in the run directory. A closed terminal or agent session no longer takes the credential brokers, and with them every running agent, down. `crucible run <run-id>` continues a prepared run.
 - Folders in the archive root whose names start with an underscore, such as `_experiments/`, are not archive entries. `check`, `list`, and `prune` skip them.
 - `crucible status` shows which guests hold a slot in the Mac-wide pool and which wait for one, so a queued producer no longer looks idle.
+- An arm may set `estimate`, how long it should take. When arms wait for a guest slot, the longest starts first and a judge goes ahead of them all, across every run on the Mac, so a long arm is no longer left to run alone at the end.
 - A producer the environment failed is relaunched once automatically, after a pause and once the network is back: a guest that would not boot or run a command, a setup command that failed on a network error, or a 5xx or broken request from the model API or gateway. The report names each relaunch.
 - The runner, not each guest's worker, keeps the Mac awake, so a pause between producers no longer lets it sleep and strand the rest of the run in dark wakes.
 - A guest that will not stop is killed instead, and a guest that cannot be cleaned up no longer ends the runner. `crucible status` calls a running run whose runner process has died `dead`.

@@ -16,6 +16,7 @@ arms:                          # 1 to 10 arms; the first is the one the others a
     candidate:
       path: ~/.claude/skills/frontend-design
       dependencies: []
+  # - estimate: 40m                                             # how long this arm should take; longer arms start first
   # - candidate: {path: ./frontend-design-v2, replaces: frontend-design}  # a variant of a baseline skill
   # - producer: {model: <larger-model>}                          # a model or effort override
   # - producer: {agent: codex, model: <codex-model>}             # another harness
@@ -136,6 +137,12 @@ To hold a previous output fixed, set an arm to `reuse: {run: ab-12345678, arm: p
 ## Arm labels and series
 
 An arm's `label` names it wherever a result is shown or archived: in `result.json`, the reports, `crucible result`, `crucible show`, and the output folders of an archive. The default says what that arm varied: `with-<skill>` for a candidate, `<skill>-variant` for a replaced skill, the agent, model, and effort for a producer override, with `-<environment>` appended when the arm sets its own environment, and `without-<skill>` or `baseline` for an arm that varies nothing. An override that names neither model nor effort is labelled after its settings file without the extension, its first extra variable, or its setup command's own name. Labels must be unique, so two arms whose defaults collide have to be labelled by hand. `series` groups repeated runs of the same question so `crucible series <name>` can tally them; runs in one series should share the task and rubric.
+
+## Estimates
+
+When arms have to wait for a guest slot, the one expected to take longest starts first, so a long arm is not left to run alone at the end. An arm's `estimate` says how long that is, in the same form as a timeout, such as `40m`. An arm without one counts as 30 minutes, and arms that tie start in the order they began waiting. The queue is shared, so estimates also order the arms of separate runs against each other, and a judge goes ahead of every arm. An estimate changes nothing else: it is not a time limit, and the judge never sees it.
+
+It helps when there are more arms than `runtime.concurrency` or several runs at once, and only the order has to be right. Earlier runs of similar arms are the best guide; a bare arm usually finishes well before one carrying a skill.
 
 ## Comparing models, effort levels, and harnesses
 

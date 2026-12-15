@@ -22,6 +22,8 @@ export interface HarborOptions {
   maxConcurrent: number;
   /** Who the guest is for, as the queue shows it: run id and agent id. */
   label: string;
+  /** A free slot goes to the highest of these waiting, across every run on this Mac. */
+  priority: number;
   signal?: AbortSignal;
   onStarted?: (process: { pid: number }) => void | Promise<void>;
 }
@@ -238,12 +240,13 @@ export interface GuestSlot {
   label: string;
   /** When it took its slot, or began waiting for one; seconds since the epoch. */
   since: number;
+  /** Its place in the queue, while it waits. */
+  priority?: number;
 }
 
 /**
  * The machine-wide slot pool as `crucible status` shows it: the guests holding
- * a slot, and those waiting for one, oldest first. Waiting guests are not
- * served in this order; whichever asks first after a slot frees takes it.
+ * a slot, oldest first, and those waiting for one, in the order they get it.
  */
 export function guestSlots(directory = GUEST_SLOTS): { capacity: number | null; running: GuestSlot[]; waiting: GuestSlot[] } {
   let names: string[];
@@ -252,11 +255,11 @@ export function guestSlots(directory = GUEST_SLOTS): { capacity: number | null; 
   const read = (name: string): GuestSlot | null => {
     try {
       const entry = JSON.parse(readFileSync(join(directory, name), "utf8")) as Partial<GuestSlot> & { name: string; pid: number };
-      return processExists(entry.pid) ? { name: entry.name, label: entry.label ?? "", since: entry.since ?? 0 } : null;
+      return processExists(entry.pid) ? { name: entry.name, label: entry.label ?? "", since: entry.since ?? 0, ...(entry.priority === undefined ? {} : { priority: entry.priority }) } : null;
     } catch { return null; }
   };
   const live = (pattern: RegExp) => names.filter((name) => pattern.test(name)).map(read)
-    .filter((guest): guest is GuestSlot => guest !== null).sort((a, b) => a.since - b.since);
+    .filter((guest): guest is GuestSlot => guest !== null).sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || a.since - b.since);
   let capacity: number | null = null;
   try { capacity = JSON.parse(readFileSync(join(directory, "capacity.json"), "utf8")) as number; } catch { /* no guest has started yet */ }
   return { capacity, running: live(/^slot-\d+\.json$/), waiting: live(/^waiting-.+\.json$/) };

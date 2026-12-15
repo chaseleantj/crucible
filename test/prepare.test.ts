@@ -391,7 +391,7 @@ test("arms may mix environments: each gets its own baseline, and a clean arm may
   // A realistic arm naming its own baseline is still refused.
   await assert.rejects(prepare(`[{environment: clean}, {candidate: {path: ./tone-skill, dependencies: ['${helper}']}}]`), /ordinary skill helper/);
   // A frozen historical arm keeps the environment it ran in.
-  await assert.rejects(prepare("[{}, {environment: clean, reuse: {run: ab-00000000, arm: x}}]"), /reuse cannot be combined with candidate, producer, environment, task, or inputs/);
+  await assert.rejects(prepare("[{}, {environment: clean, reuse: {run: ab-00000000, arm: x}}]"), /reuse cannot be combined with candidate, producer, environment, task, inputs, or estimate/);
   await assert.rejects(prepare("[{}, {environment: sterile}]"), /arms\[1\]\.environment must be realistic or clean/);
 });
 

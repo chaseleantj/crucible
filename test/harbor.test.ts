@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { HarborSession } from "../src/harbor.js";
+import { HarborSession, guestSlots } from "../src/harbor.js";
 import { loadConfig, runtimeFor } from "../src/config.js";
 import { prepareRun } from "../src/prepare.js";
 import { tempDirectory } from "./support/files.js";
@@ -67,4 +67,13 @@ test("guest runtime defaults are explicit and legacy host execution is rejected"
   await assert.rejects(load({ runtime: { backend: "host" } }), /runtime may only set/);
   await assert.rejects(load({ arms: [{ reuse: { run: "ab-12345678", arm: "old" }, task: "changed" }] }), /cannot be combined/);
   await assert.rejects(prepareRun({ ...await load(), nodeModules: "/host/node_modules" }, paths), /install dependencies with producer.setup/);
+});
+
+test("waiting guests are listed in the order they get a slot", async (t) => {
+  const directory = join(await tempDirectory(t, "crucible-slots-"), "pool");
+  await mkdir(directory);
+  const ticket = (name: string, priority: number, since: number) =>
+    writeFile(join(directory, `waiting-${name}.json`), JSON.stringify({ name, pid: process.pid, label: name, priority, since }));
+  await Promise.all([ticket("short", 10, 1), ticket("long-late", 40, 3), ticket("long-early", 40, 2)]);
+  assert.deepEqual(guestSlots(directory).waiting.map((guest) => guest.name), ["long-early", "long-late", "short"]);
 });

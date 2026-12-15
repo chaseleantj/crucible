@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import test from "node:test";
 import { InfrastructureError, UserError, isInfrastructureFailure } from "../src/errors.js";
-import { completionOutcome, gatewayFailure, reachable, relaunchOnce, startRun, stillDriving, stopRun, type ProducerFailure } from "../src/runner.js";
+import { completionOutcome, gatewayFailure, queuePriority, reachable, relaunchOnce, startRun, stillDriving, stopRun, type ProducerFailure } from "../src/runner.js";
 import { readRunState, recordRunner, setRunState, updateJudge, updateProducer } from "../src/state.js";
 import { renderStatus, statusJson } from "../src/status.js";
 import { prepareFixture } from "./support/run.js";
@@ -101,6 +101,17 @@ test("failures are classified by where they came from", () => {
   assert.equal(isInfrastructureFailure(new Error("Harbor worker exited (signal)")), true);
   assert.equal(isInfrastructureFailure(new InfrastructureError("Setup command failed with 1 on a network error (DNS): npm ci")), true);
   assert.equal(isInfrastructureFailure(new UserError("Guest ran out of memory")), false);
+});
+
+test("longer arms queue ahead of shorter ones, an arm without an estimate counts as 30 minutes, and a judge goes first", async (t) => {
+  const { run } = await prepareFixture(t);
+  const [first, second] = Object.keys(run.assignment.arms) as [string, string];
+  const arm = (id: string) => run.config.arms.find(({ label }) => label === run.assignment.arms[id])!;
+  arm(first).estimateMs = 29 * 60_000;
+  assert.ok(queuePriority(run, second) > queuePriority(run, first));
+  arm(first).estimateMs = 31 * 60_000;
+  assert.ok(queuePriority(run, first) > queuePriority(run, second));
+  assert.ok(queuePriority(run, "j-judge") > queuePriority(run, first));
 });
 
 test("status calls a running run whose runner died dead, and shows which of its guests wait for a slot", async (t) => {
