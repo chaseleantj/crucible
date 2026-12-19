@@ -70,6 +70,9 @@ test("--detach hands the command to a background process that writes to the run'
   assert.match(launched.stdout, new RegExp(`Running ${run.runId} in the background \\(pid \\d+\\)`));
   assert.ok(launched.stdout.includes(`Log: ${log}\n`));
   assert.ok(launched.stdout.includes(`crucible status ${run.runId} --watch`));
+  // The background process is the run's runner at once, so a wait started now finds it driven.
+  const pid = Number(/pid (\d+)/.exec(launched.stdout)![1]);
+  assert.equal(JSON.parse(await readFile(join(run.runDir, "state.json"), "utf8")).runner.pid, pid);
 
   // The background process runs the same command without --detach. This run
   // has no outputs yet, so it stops at once, and says why in the log.
@@ -84,7 +87,7 @@ test("--detach hands the command to a background process that writes to the run'
 
   const status = await crucible(["status", run.runId, "--detach"], env, root);
   assert.equal(status.code, 2);
-  assert.match(status.stderr, /crucible status has no option --detach\.\n  It takes --watch or --json\./);
+  assert.match(status.stderr, /crucible status has no option --detach\.\n  It takes --watch, --wait or --json\./);
 });
 
 test("a mistyped command, option or argument count exits 2 with a suggestion, and -h works anywhere", async (t) => {

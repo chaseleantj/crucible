@@ -1,5 +1,6 @@
 import { watch as fsWatch } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { armChanges } from "./baseline.js";
 import { processMatches } from "./agent.js";
 import { guestSlots } from "./harbor.js";
@@ -9,7 +10,7 @@ import { loadRun } from "./run.js";
 import { readRunState } from "./state.js";
 import { scanRuns } from "./store.js";
 import { bar, columns, duration, paint, rule, since, table, tty, wrap } from "./term.js";
-import type { PathsConfig, ProducerStatus, ResolvedRun, RunView } from "./types.js";
+import type { PathsConfig, ProducerStatus, ResolvedRun, RunState, RunView } from "./types.js";
 
 export async function renderStatus(run: ResolvedRun, slots: Slots = guestSlots(), { slots: withSlots = true } = {}): Promise<string> {
   const view = await readRunState(run.runDir);
@@ -221,6 +222,45 @@ export async function watch(render: () => Promise<string>, finished: () => Promi
 /** Follows one run until no agent of it is at work. */
 export async function watchStatus(run: ResolvedRun): Promise<void> {
   await watch(() => renderStatus(run), async () => !await runDriven(await readRunState(run.runDir)), [join(run.runDir, "state.json")]);
+}
+
+/** Run states that mean someone has to step in before the run can go on. */
+const NEEDS_A_HAND: ReadonlySet<RunState> = new Set<RunState>(["running", "failed", "stopped"]);
+
+/**
+ * Blocks without drawing until nothing drives the run, then reports where it
+ * stands and how long the wait took: the way for an agent that started a run
+ * to learn how it ended. It also returns when an agent stalls during the wait,
+ * since that is news too; a stall already there when the wait began is not
+ * reported again, so waiting once more runs to the end. Not `ok` when the run
+ * needs a hand.
+ */
+export async function waitStatus(run: ResolvedRun, pollMs = 2_000): Promise<{ report: string; ok: boolean }> {
+  const began = Date.now();
+  const known = new Set(await stalledAgents(run));
+  let stalled: string[] = [];
+  while (await runDriven(await readRunState(run.runDir))) {
+    const now = await stalledAgents(run);
+    stalled = now.filter((id) => !known.has(id));
+    if (stalled.length > 0) break;
+    // An agent that picked up again and stalls a second time is news again.
+    for (const id of known) if (!now.includes(id)) known.delete(id);
+    await sleep(pollMs);
+  }
+  const view = await readRunState(run.runDir);
+  const waited = `Waited ${duration(Date.now() - began)}`;
+  const ending = stalled.length > 0
+    ? `${waited}: ${stalled.join(", ")} stalled. The run carries on; wait again to follow it to the end.`
+    : `${waited}: nothing is driving ${run.runId} now. It stands at ${view.state}.`;
+  return { report: `${await renderStatus(run)}\n\n${ending}`, ok: stalled.length === 0 && !NEEDS_A_HAND.has(view.state) };
+}
+
+/** The run's agents that are running but stalled: silent too long, or their process gone. */
+async function stalledAgents(run: ResolvedRun): Promise<string[]> {
+  const view = await readRunState(run.runDir);
+  const agents: [string, ProducerStatus, number][] = Object.entries(view.producers).map(([id, producer]) => [id, producer, run.config.producer.timeoutMs]);
+  if (view.judge && run.config.judge) agents.push(["judge", view.judge, run.config.judge.timeoutMs]);
+  return agents.filter(([, agent, timeoutMs]) => liveStatus(agent, timeoutMs, null).startsWith("stalled")).map(([id]) => id);
 }
 
 /** Follows every run at work until none is. A run that starts meanwhile joins at the next redraw. */

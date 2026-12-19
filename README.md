@@ -102,6 +102,7 @@ The same workflow is available manually:
 ```sh
 crucible run examples/first-test/experiment.yaml --detach
 crucible status --watch      # follow every run at work
+crucible status 1c62 --wait  # for an agent: block until the run ends, then print where it stands
 crucible result              # the newest result: outcome, scores, time and tokens
 crucible show 1c62 <arm>     # serve one arm's output live; without an arm, open the report
 crucible                     # runs at work, runs not archived, and the newest results

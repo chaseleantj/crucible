@@ -28,11 +28,7 @@ If `prepare` stops because a baseline skill or project file names a candidate, a
 
 Start `crucible run <experiment.yaml> --detach`. It prepares the run, prints the run ID and a log path, and returns; a background process then runs the producers, judges, reports, and archives. Always detach: the agents' credentials go through the runner process, so a runner tied to your session would fail every producer when the session ends. If the run does not start, read the log it printed.
 
-Check `crucible status <run-id> --json` every few minutes. Stay quiet while everything is healthy. Tell the user when:
-
-- an agent becomes `quiet`, `stalled`, or `failed` (say which arm and the error);
-- an agent is `near timeout` (say how much time is left and whether files are still changing);
-- all producers finish, with their elapsed times.
+Then run `crucible status <run-id> --wait` in the background. It prints nothing until the run ends or an agent stalls, then prints the status and how long it waited, and exits 1 when the run failed, stopped, died or stalled. Tell the user what it printed, with the times it measured and never an estimate. If it returned for a stall, say which arm and wait again: the second wait sits through that stall to the end. Do not write a polling loop of your own. A run passes through moments with no agent at work that are not its end, such as the gap between the producers and the judge, and `--wait` knows them.
 
 If the user asks how it is going, answer from `--json`, not from memory. If an arm fails or is stopped, `crucible start <run-id> --detach` relaunches it from the frozen inputs. Detach `crucible judge <run-id>` the same way. Use `crucible stop <run-id>` rather than killing processes; it stops the judge as well as producers. If the user wants to watch themselves, point them to `crucible status --watch`, and once it finishes to `crucible result <run-id>` and `crucible show <run-id> [arm]`.
 

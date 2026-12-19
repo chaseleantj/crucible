@@ -14,7 +14,7 @@ crucible capture <run>
 crucible report <run>
 crucible archive <run> [--to <dir>] [--build-dir <dir>]
 crucible list [filter] [--all] [--json]
-crucible status [run] [--watch] [--json]
+crucible status [run] [--watch] [--wait] [--json]
 crucible result [run] [--json]
 crucible show [run] [arm] [page]
 crucible logs [run] [--follow]
@@ -54,7 +54,7 @@ The winner is the judge's own choice, revealed. The runner never rewrites a verd
 
 `crucible` on its own runs `crucible list`. It shows the runs with an agent at work, the runs not yet archived, and the archived results, each with its outcome. A terminal sees the 12 newest results and a pipe sees them all; `--all` shows every result in a terminal too, and a filter word keeps the runs whose ID, name, series, or arm labels contain it. `--json` prints the whole scan: the runs at work and unfinished, every archived result, and the entries whose result cannot be read. `crucible series <name>` tallies the reported runs of one series — wins per arm, and the mean total and mean tokens per arm — and `crucible series` alone lists every series. Both read the archive as well as the run records, so a series keeps every run after their records are pruned. Totals compare only within a series, where the rubric and task are the same.
 
-`crucible status` with no run shows every run with an agent at work, each as `crucible status <run>` would, with the guest slots once at the end; `--watch` follows them until nothing is driving any of them, including the gap between the producers and the judge, and `--json` prints a list of the per-run JSON. In a terminal, `--watch` redraws one frame in place and rings the bell when the work is done; in a pipe it prints each changed frame.
+`crucible status` with no run shows every run with an agent at work, each as `crucible status <run>` would, with the guest slots once at the end; `--watch` follows them until nothing is driving any of them, including the gap between the producers and the judge, and `--json` prints a list of the per-run JSON. In a terminal, `--watch` redraws one frame in place and rings the bell when the work is done; in a pipe it prints each changed frame. `crucible status <run> --wait` is the quiet form, for an agent that started a run and has to say how it ended: it prints nothing until nothing drives the run, then the status and how long it waited. It also returns when an agent stalls during the wait; waiting again sits through that stall to the end. It exits 1 when the run is left running with nothing driving it, failed or stopped, or when it returned for a stall. A detached command names its background process as the run's runner before it returns, so a wait started straight after never finds the run idle.
 
 `crucible result [run]` prints a result in the terminal: the task, the outcome and the judge's confidence and summary, the criterion scores per arm with each row's best marked, the control guess, each arm's agent, model, effort, time, and tokens, and every warning. Without a run it shows the newest result. It reads the archived copy when there is one, so it keeps working after the run record is pruned; `--json` prints `result.json`.
 

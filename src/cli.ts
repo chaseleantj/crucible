@@ -17,10 +17,11 @@ import { prepareRun } from "./prepare.js";
 import { AUTO_PRUNE_MIN_AGE_DAYS, formatBytes, pruneCandidates, pruneOldRuns, pruneRun } from "./prune.js";
 import { reportRun, cleanRun } from "./report.js";
 import { listRuns, loadRun, loadRunLocation } from "./run.js";
+import { recordRunner } from "./state.js";
 import { agentChecks, startRun, stopRun } from "./runner.js";
 import { harborChecks } from "./harbor.js";
 import { renderSeries, renderSeriesIndex } from "./series.js";
-import { boardJson, renderBoard, renderStatus, statusJson, watchBoard, watchStatus } from "./status.js";
+import { boardJson, renderBoard, renderStatus, statusJson, waitStatus, watchBoard, watchStatus } from "./status.js";
 import { checkArchive, deleteEach, scanExperiments, storeRoots, type LiveRun } from "./store.js";
 import { columns, done, either, fit, paint, printError, rule, short, suggest, table, tty, wrap } from "./term.js";
 import { AGENTS, type AgentName, type ResolvedRun, type ShotIndex } from "./types.js";
@@ -170,12 +171,17 @@ const COMMANDS: Record<string, Command> = {
     group: "Watch and read results",
     args: "[run]",
     max: 1,
-    flags: { "--watch": { about: "redraw as it changes, until no agent is at work" }, "--json": { about: "the same view as JSON, for an agent" } },
+    flags: {
+      "--watch": { about: "redraw as it changes, until no agent is at work" },
+      "--wait": { about: "print nothing until the run ends or an agent stalls, then where it stands; for an agent" },
+      "--json": { about: "the same view as JSON, for an agent" },
+    },
     summary: "Show how a run's agents are doing, or every run at work",
     about: `Each agent's state, time against its budget, last activity, tool calls and changed files, with the guest slots this Mac is using. Without a run it shows every run with an agent at work. ${RUN_REF}\n\nStates: running is fine; quiet means five minutes without output and stalled fifteen; near timeout means past 80% of the budget.`,
-    examples: [["crucible status --watch", "follow everything that is running"], ["crucible status 1c62 --json", "one run, for an agent"]],
+    examples: [["crucible status --watch", "follow everything that is running"], ["crucible status 1c62 --wait", "block until the run ends, for an agent"], ["crucible status 1c62 --json", "one run, for an agent"]],
     action: async ([ref], flags) => {
       if (!ref) {
+        if (flags.has("--wait")) throw new UserError("crucible status --wait needs a run.", { hint: "crucible status <run> --wait" });
         if (flags.has("--json")) stdout.write(`${await boardJson()}\n`);
         else if (flags.has("--watch")) await watchBoard();
         else stdout.write(`${await renderBoard()}\n`);
@@ -183,6 +189,11 @@ const COMMANDS: Record<string, Command> = {
       }
       const run = await loadRun(findRecord(ref));
       if (flags.has("--json")) stdout.write(`${await statusJson(run)}\n`);
+      else if (flags.has("--wait")) {
+        const { report, ok } = await waitStatus(run);
+        stdout.write(`${report}\n`);
+        if (!ok) process.exitCode = 1;
+      }
       else if (flags.has("--watch")) await watchStatus(run);
       else stdout.write(`${await renderStatus(run)}\n`);
     },
@@ -477,7 +488,7 @@ async function runCommand([target]: string[], flags: Flags): Promise<void> {
  * credential brokers live in the runner process, so a runner tied to a
  * terminal or agent session would take every producer down with it.
  */
-function launchDetached(run: ResolvedRun, args: string[]): void {
+async function launchDetached(run: ResolvedRun, args: string[]): Promise<void> {
   const log = join(run.runDir, "runner.log");
   const output = openSync(log, "a", 0o600);
   try {
@@ -487,10 +498,14 @@ function launchDetached(run: ResolvedRun, args: string[]): void {
       stdio: ["ignore", output, output],
     });
     child.unref();
+    // The background process names itself the runner only once its checks pass.
+    // Naming it here means the run reads as driven from the moment this returns,
+    // so a wait started straight after does not find it idle.
+    if (child.pid) await recordRunner(run.runDir, child.pid);
     stdout.write([
       done(`Running ${run.runId} in the background (pid ${child.pid}).`),
       `Log: ${log}`,
-      `Follow it with: crucible status ${run.runId} --watch`,
+      `Follow it with: crucible status ${run.runId} --watch, or block until it ends with --wait`,
       "",
     ].join("\n"));
   } finally {
