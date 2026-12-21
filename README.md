@@ -37,7 +37,7 @@ Tests can produce Markdown, SVGs, web pages, slide decks, or interactive 3D scen
 
 - An Apple silicon Mac running macOS 26 or newer, Node 24+, and the [Apple Container runtime](https://github.com/apple/container) installed and started.
 - Python 3.12+ for Harbor. The setup script installs its pinned dependencies into a dedicated virtual environment.
-- A login for each provider you use. The Linux image contains the agent CLIs; host CLIs remain useful for signing in and refreshing your login. [CREDENTIALS.md](CREDENTIALS.md) covers authentication.
+- A login for each provider you use. Crucible matches the [Claude and Codex versions on your PATH](docs/runtime.md#cli-versions). [CREDENTIALS.md](CREDENTIALS.md) covers authentication.
 
 If `container system start` asks for a kernel, run `container system kernel set --recommended` and start it again.
 

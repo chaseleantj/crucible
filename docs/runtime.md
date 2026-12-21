@@ -71,3 +71,9 @@ The credential broker stays on the host. Agents receive stand-in tokens, and the
 The judge receives anonymous outputs in shuffled order. Preparation checks for explicit candidate names and copied withheld inputs; output style can still reveal a treatment. Reports reveal the arm labels after judging.
 
 `sandbox: false` is no longer supported. Remove it when migrating an older experiment. Host `nodeModules` sharing is also rejected; use a Linux setup command such as `producer: {agent: claude, setup: npm ci}` with a frozen package manifest and lockfile. Old reports and archives remain readable.
+
+## CLI versions
+
+Setup, doctor and run startup check every absolute directory on PATH for Claude Code and Codex. Crucible selects the newest stable version of each, comparing version numbers numerically. It installs the corresponding Linux npm packages in a guest image cached by version pair. A change triggers a build on first use. All guests launched by the same invocation share that image. A separate restart or judge command checks again. Each agent’s runtime.json records the actual guest versions.
+
+If a CLI is absent, its package uses npm’s latest tag at image build time. An installed CLI with no readable stable version or an unavailable matching package stops startup. Cursor stays pinned. Host binaries and credentials are never copied into the image.

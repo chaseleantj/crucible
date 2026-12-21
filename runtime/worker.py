@@ -365,7 +365,7 @@ class Worker:
                     args = ["run", "--cap-add", "CAP_NET_ADMIN", *args[1:]]
                 return await super()._run_container_command(args, **kwargs)
 
-        image = json.loads((RUNTIME / "image.json").read_text())["name"]
+        image = request["image"]
         self.environment = FirewallEnvironment(
             environment_dir=RUNTIME, environment_name="crucible", session_id=self.name,
             trial_paths=TrialPaths(trial_dir=Path(self.scratch.name)),
