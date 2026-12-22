@@ -72,6 +72,20 @@ test("codex enables automatic review inside the guest and does not load user con
   assert.notEqual(command.env.OPENAI_API_KEY, process.env.OPENAI_API_KEY);
 });
 
+test("claude can delegate to its built-in subagents without a frozen definition", async (t) => {
+  const producerDir = await adapterFixture(t);
+  const command = await adapterFor("claude").prepare({
+    producerDir,
+    cwd: join(producerDir, "source"),
+    runtimeDir: join(producerDir, ".runtime"),
+    prompt: "task",
+    config: { agent: "claude", timeoutMs: 1000 },
+  });
+  t.after(() => command.release?.());
+  assert.ok(command.args[command.args.indexOf("--tools") + 1]!.split(",").includes("Task"));
+  assert.ok(!command.args.includes("--plugin-dir"));
+});
+
 test("claude argv names nothing about the arm: subagents ride in a plugin dir, model and effort in the settings file", async (t) => {
   const producerDir = await adapterFixture(t);
   const contextDir = join(producerDir, ".context", "subagents");

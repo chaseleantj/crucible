@@ -317,7 +317,7 @@ const claudeAdapter: AgentAdapter = {
       "--permission-prompts",
       "none",
       "--tools",
-      subagents.length > 0 ? "Bash,Read,Write,Edit,Glob,Grep,Task" : "Bash,Read,Write,Edit,Glob,Grep",
+      "Bash,Read,Write,Edit,Glob,Grep,Task",
       "--settings",
       settingsPath,
       "--setting-sources",
