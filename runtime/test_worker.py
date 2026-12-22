@@ -1,11 +1,12 @@
 import asyncio
 import base64
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
 import subprocess
 from pathlib import Path
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -145,9 +146,27 @@ class BoundaryTests(unittest.TestCase):
                 worker.validate_upload(arm)
 
 
+@contextmanager
+def case_sensitive_directory():
+    """A folder that tells File from file, as a guest's disk does; on a Mac that takes a disk image."""
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        (root / "probe").touch()
+        if not (root / "PROBE").exists():
+            yield root
+            return
+        image, volume = root / "disk.sparseimage", root / "volume"
+        subprocess.run(["hdiutil", "create", "-quiet", "-size", "20m", "-type", "SPARSE", "-fs", "Case-sensitive HFS+", image], check=True)
+        subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", volume, image], check=True)
+        try:
+            yield volume
+        finally:
+            subprocess.run(["hdiutil", "detach", "-quiet", "-force", volume], check=True)
+
+
 class StagingTests(unittest.TestCase):
-    def stage(self, build, excluded=()):
-        with tempfile.TemporaryDirectory() as temporary:
+    def stage(self, build, excluded=(), directory=tempfile.TemporaryDirectory):
+        with directory() as temporary:
             source, staging = Path(temporary) / "source", Path(temporary) / "copy"
             source.mkdir()
             build(source, Path(temporary))
@@ -175,6 +194,21 @@ class StagingTests(unittest.TestCase):
                                    "escape (absolute or external link)", "pipe (special file)"])
         self.assertEqual(files, [".scratch", "assets", "assets/photo.jpg", "assets/same-photo.jpg@", "deck.html"])
 
+    def test_keeps_one_of_the_names_a_mac_cannot_tell_apart(self):
+        def build(source, outside):
+            # Debian 12's libcharls2, which Blender pulls in.
+            (source / "libcharls.so.2.4.1").write_text("library")
+            (source / "libcharls.so.2").symlink_to("libcharls.so.2.4.1")
+            (source / "libCharLS.so.2").symlink_to("libcharls.so.2")
+            (source / "Notes.md").symlink_to("notes.md")
+            (source / "notes.md").write_text("a real file wins over a link")
+            (source / "A").mkdir()
+            (source / "A" / "same").write_text("other folder")
+            (source / "same").write_text("no clash across folders")
+        omitted, files = self.stage(build, directory=case_sensitive_directory)
+        self.assertEqual(omitted, ["Notes.md (same name as notes.md on a Mac)", "libCharLS.so.2 (same name as libcharls.so.2 on a Mac)"])
+        self.assertEqual(files, ["A", "A/same", "libcharls.so.2.4.1", "libcharls.so.2@", "notes.md", "same"])
+
     def test_top_level_exclusions_are_not_reported(self):
         def build(source, outside):
             (source / ".runtime").mkdir()
@@ -186,44 +220,66 @@ class StagingTests(unittest.TestCase):
 
 
 class CollectTests(unittest.IsolatedAsyncioTestCase):
+    async def collect(self, tar):
+        """Collects from a guest whose tar is the shell script `tar`; returns the workspace, the kept archive and the outcome."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        instance = worker.Worker()
+        self.addCleanup(instance.scratch.cleanup)
+        instance.workspace = root / "workspace"
+        (instance.workspace / "source").mkdir(parents=True)
+        self.commands = []
+
+        async def run(command, **kwargs):
+            self.commands.append(command)
+            return SimpleNamespace(return_code=0, stdout='[".venv (virtualenv)"]\n', stderr="")
+
+        instance.environment = SimpleNamespace(exec=run)
+        spawn = asyncio.create_subprocess_exec
+
+        async def guest(*command, **kwargs):
+            self.guest_command = command
+            return await spawn("/bin/sh", "-c", tar, **kwargs)
+
+        keep = root / "logs" / "uncollected.tar"
+        with patch.object(worker.asyncio, "create_subprocess_exec", guest):
+            try:
+                outcome = await instance.collect("source", str(keep))
+            except RuntimeError as error:
+                outcome = str(error)
+        self.assertEqual([path.name for path in instance.workspace.iterdir()], ["source"])
+        return instance.workspace / "source", keep, outcome
+
+    def archive(self, *members):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "guest.tar"
+        with tarfile.open(path, "w") as tar:
+            for name, link in members:
+                entry = tarfile.TarInfo(name)
+                if link:
+                    entry.type, entry.linkname = tarfile.SYMTYPE, link
+                tar.addfile(entry)
+        return f"cat {path}"
+
     async def test_downloads_the_staged_copy_and_reports_what_was_left_out(self):
-        with tempfile.TemporaryDirectory() as root:
-            instance = worker.Worker()
-            self.addCleanup(instance.scratch.cleanup)
-            instance.workspace = Path(root)
-            (instance.workspace / "source").mkdir()
-            commands = []
+        source, keep, outcome = await self.collect(self.archive(("./deck.html", None)))
+        self.assertEqual(outcome, {"omitted": [".venv (virtualenv)"]})
+        copy = self.guest_command[-2]
+        self.assertTrue(copy.startswith("/run/crucible/collect-"))
+        self.assertIn("/workspace/source", self.commands[0])
+        self.assertIn(f"rm -rf -- {copy}", self.commands)
+        self.assertTrue((source / "deck.html").exists())
+        self.assertFalse(keep.exists())
 
-            async def run(command, **kwargs):
-                commands.append(command)
-                return SimpleNamespace(return_code=0, stdout='[".venv (virtualenv)"]\n', stderr="")
+    async def test_a_failed_tar_names_the_collected_path_and_its_error(self):
+        _, keep, outcome = await self.collect("echo 'disk trouble' >&2; exit 2")
+        self.assertEqual(outcome, "Could not copy source out of the guest: tar exited 2: disk trouble")
+        self.assertFalse(keep.exists())
 
-            async def download(guest, local):
-                Path(local).mkdir(parents=True)
-                (Path(local) / "deck.html").write_text("slides")
-
-            instance.environment = SimpleNamespace(exec=run, download_dir=AsyncMock(side_effect=download))
-            result = await instance.collect("source")
-            self.assertEqual(result, {"omitted": [".venv (virtualenv)"]})
-            copy = instance.environment.download_dir.await_args.args[0]
-            self.assertTrue(copy.startswith("/run/crucible/collect-"))
-            self.assertIn("/workspace/source", commands[0])
-            self.assertTrue(any(command == f"rm -rf -- {copy}" for command in commands))
-            self.assertEqual((instance.workspace / "source" / "deck.html").read_text(), "slides")
-
-    async def test_download_failure_names_the_collected_path(self):
-        with tempfile.TemporaryDirectory() as root:
-            instance = worker.Worker()
-            self.addCleanup(instance.scratch.cleanup)
-            instance.workspace = Path(root)
-            (instance.workspace / "source").mkdir()
-
-            async def run(command, **kwargs):
-                return SimpleNamespace(return_code=0, stdout="[]\n", stderr="")
-
-            instance.environment = SimpleNamespace(exec=run, download_dir=AsyncMock(side_effect=RuntimeError("tar exited 2")))
-            with self.assertRaisesRegex(RuntimeError, "Could not copy source out of the guest: tar exited 2"):
-                await instance.collect("source")
+    async def test_an_archive_that_cannot_be_unpacked_is_kept_with_the_reason(self):
+        _, keep, outcome = await self.collect(self.archive(("./render.png", None), ("./escape", "../../outside")))
+        self.assertRegex(outcome, "Could not copy source out of the guest: .*escape.*outside the destination")
+        self.assertIn(f"The files are kept in {keep}", outcome)
+        with tarfile.open(keep) as tar:
+            self.assertEqual(tar.getnames(), ["./render.png", "./escape"])
 
 
 class SupervisorTests(unittest.TestCase):

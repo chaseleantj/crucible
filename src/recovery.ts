@@ -6,10 +6,12 @@ import { errorMessage, UserError } from "./errors.js";
 
 /** Beside a producer's logs: what the last collection left out of its output. */
 export const COLLECTION_FILE = "collection.json";
+/** In the same place: the guest's files, when they arrived but could not be unpacked. */
+export const UNCOLLECTED_FILE = "uncollected.tar";
 
 /** Keep failed work outside the disposable workspace, including across relaunches. */
 export async function collectAgentOutput(
-  session: { collect(path: string): Promise<string[] | void> },
+  session: { collect(path: string, keep: string): Promise<string[] | void> },
   directory: string,
   logDir: string,
   path: string,
@@ -23,7 +25,7 @@ export async function collectAgentOutput(
     await writeJson(join(recovery, "failure.json"), { ...failure, collected: false });
   }
   try {
-    const omitted = (await session.collect(path)) ?? [];
+    const omitted = (await session.collect(path, join(logDir, UNCOLLECTED_FILE))) ?? [];
     if (recovery) {
       const source = join(directory, path);
       await cp(source, join(recovery, "output"), {

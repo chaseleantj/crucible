@@ -166,9 +166,12 @@ export class HarborSession {
     return (await this.request<{ port: number }>("forward", { port: hostPort })).port;
   }
 
-  /** Copies the guest's files back; returns what was left out because the host cannot unpack it safely. */
-  async collect(relativePath = "."): Promise<string[]> {
-    return (await this.request<{ omitted?: string[] }>("collect", { relative: relativePath })).omitted ?? [];
+  /**
+   * Copies the guest's files back; returns what was left out because the host cannot unpack it safely.
+   * If unpacking still fails, the guest's files stay in the tar file `keep`.
+   */
+  async collect(relativePath: string, keep: string): Promise<string[]> {
+    return (await this.request<{ omitted?: string[] }>("collect", { relative: relativePath, keep })).omitted ?? [];
   }
 
   /**

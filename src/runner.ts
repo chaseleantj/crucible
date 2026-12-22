@@ -12,7 +12,7 @@ import { collectProjectInstructions, copyTree, makeReadOnly, removeTree } from "
 import { agentAtWork } from "./health.js";
 import { readJson, writeJson } from "./json.js";
 import { harborChecks, memoryFailure, openHarbor, type HarborSession } from "./harbor.js";
-import { COLLECTION_FILE, collectAgentOutput } from "./recovery.js";
+import { COLLECTION_FILE, UNCOLLECTED_FILE, collectAgentOutput } from "./recovery.js";
 import { skillLoader, type SkillCatalogEntry } from "./skills.js";
 import { subagentLoader, type SubagentCatalogEntry } from "./subagents.js";
 import { appendRunEvent, readRunState, recordRunner, resetProducer, setRunState, trackAgent, updateJudge, updateProducer } from "./state.js";
@@ -359,7 +359,7 @@ async function launchProducer(run: ResolvedRun, producerId: string): Promise<Pro
     const setupFailure = await runSetup({ run, id: producerId, directory: producerDir, cwd: sourceDir, runtimeDir, logDir, config, session });
     if (setupFailure) throw setupFailure.infrastructure ? new InfrastructureError(setupFailure.message) : new UserError(setupFailure.message);
     // Freeze the baseline after setup, matching the files the agent will see.
-    await session.collect("source");
+    await session.collect("source", join(logDir, UNCOLLECTED_FILE));
     await recordBaseline(run, producerId);
     result = await executeAgent({
       run, id: producerId, directory: producerDir, cwd: sourceDir, runtimeDir, logDir,

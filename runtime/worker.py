@@ -13,6 +13,7 @@ import shlex
 import shutil
 import signal
 import sys
+import tarfile
 import tempfile
 import time
 import uuid
@@ -201,8 +202,11 @@ def staging_script(source, staging, excluded):
     # Harbor unpacks downloads with tarfile's "data" filter, which aborts the whole
     # copy on one absolute or escaping link or special file. A virtualenv is full
     # of such links and is never a deliverable, so the copy leaves it out whole.
+    # A Mac's disk also takes names that differ only in case, or in how an accent is
+    # encoded, for one name. One entry per name is copied: a real file before a link,
+    # and never first a link to its own other spelling, which would point at itself.
     return f"""
-import json, os, shutil, stat
+import json, os, shutil, stat, unicodedata
 source, staging, excluded = {source!r}, {staging!r}, {sorted(excluded)!r}
 root = os.path.realpath(source)
 omitted = []
@@ -217,20 +221,37 @@ def reason(path):
         return None if inside and not os.path.isabs(os.readlink(path)) else "absolute or external link"
     return None if stat.S_ISREG(mode) else "special file"
 
+def mac_name(name):
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
+
+def preference(directory, name):
+    path = os.path.join(directory, name)
+    link = os.path.islink(path)
+    return link, link and mac_name(os.path.normpath(os.readlink(path))) == mac_name(name), name
+
 def ignore(directory, names):
     skipped = []
-    for name in names:
+    kept = {{}}
+    for name in sorted(names, key=lambda name: preference(directory, name)):
         path = os.path.join(directory, name)
         if directory == source and name in excluded:
             skipped.append(name)
         elif why := reason(path):
             omitted.append(f"{{os.path.relpath(path, source)}} ({{why}})")
             skipped.append(name)
+        elif (twin := kept.setdefault(mac_name(name), name)) != name:
+            omitted.append(f"{{os.path.relpath(path, source)}} (same name as {{twin}} on a Mac)")
+            skipped.append(name)
     return skipped
 
 shutil.copytree(source, staging, symlinks=True, ignore=ignore)
 print(json.dumps(sorted(omitted)))
 """
+
+
+def unpack(archive, target):
+    with tarfile.open(archive) as tar:
+        tar.extractall(target, filter="data")
 
 
 def firewall_script():
@@ -497,7 +518,36 @@ class Worker:
                     run.cancel()
                     await asyncio.gather(run, return_exceptions=True)
 
-    async def collect(self, relative):
+    async def download(self, guest_directory, target, keep):
+        """
+        Copies a guest directory to the host through a tar file on disk. Harbor's own
+        download unpacks the stream as it arrives, so a failure to unpack is reported
+        as a failed tar without a reason, and the files are gone with the guest.
+        An archive that cannot be unpacked is moved to `keep`.
+        """
+        archive = target.parent / "download.tar"
+        with archive.open("wb") as output:
+            process = await asyncio.create_subprocess_exec(
+                "container", "exec", "--user", "root", self.name, "tar", "cf", "-", "-C", guest_directory, ".",
+                stdin=asyncio.subprocess.DEVNULL, stdout=output, stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                _, stderr = await process.communicate()
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+        if process.returncode:
+            raise RuntimeError(f"tar exited {process.returncode}: {stderr.decode(errors='replace').strip()[-1500:]}")
+        try:
+            await asyncio.to_thread(unpack, archive, target)
+        except Exception as error:
+            keep.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.move(archive, keep)
+            raise RuntimeError(f"{error}. The files are kept in {keep}") from error
+        archive.unlink()
+
+    async def collect(self, relative, keep):
         target = workspace_path(self.workspace, relative)
         with tempfile.TemporaryDirectory(prefix=".crucible-collect-", dir=target.parent) as temporary:
             staging = Path(temporary) / "result"
@@ -509,7 +559,7 @@ class Worker:
                 staged = await self.checked("/usr/bin/python3 -I -c " + shlex.quote(staging_script(guest_source, guest_copy, retained)), user="root", timeout_sec=300)
                 omitted = json.loads(staged.stdout.strip().splitlines()[-1])
                 try:
-                    await asyncio.wait_for(self.environment.download_dir(guest_copy, staging), 300)
+                    await asyncio.wait_for(self.download(guest_copy, staging, Path(keep)), 300)
                 except Exception as error:
                     raise RuntimeError(f"Could not copy {relative} out of the guest: {error}") from error
             finally:
@@ -587,7 +637,7 @@ async def main():
                 elif operation == "forward":
                     result = await worker.forward(request["port"])
                 elif operation == "collect":
-                    result = await worker.collect(request.get("relative", "."))
+                    result = await worker.collect(request["relative"], request["keep"])
                 elif operation == "close":
                     break
                 else:
