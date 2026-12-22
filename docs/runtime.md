@@ -23,6 +23,10 @@ Omitted fields keep their defaults. These values must be positive integers; conc
 
 For small tasks, `cpus: 1` and `memoryMb: 2048` may suffice. Increasing concurrency to 10 configures 40 GiB of guest memory at the default size, or 20 GiB at 2048 MiB. Allow room for macOS, other apps, and VM overhead, and measure the actual workload before increasing concurrency. Crucible does not automatically choose resources based on the task.
 
+### No graphics card
+
+Guests have no access to the Mac's GPU. WebGL in Chromium uses software rendering, and tools such as Blender run on the CPU, for producers and the judge alike. Every arm has the same limit, but heavy GPU work, such as path tracing, light baking or large real-time scenes, can take hours, and pages run far slower than on a normal machine. Crucible is a poor fit for it.
+
 For browser-heavy 3D tasks, start with `memoryMb: 8192` per VM. Multiple Chromium captures using software rendering can exhaust a 4 GiB guest. Producer and judge instructions ask agents to capture sequentially and close each browser before opening the next; the memory limit below is enforced even if an agent ignores that guidance.
 
 ### Memory exhaustion and recovery

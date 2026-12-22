@@ -125,6 +125,8 @@ For a custom test, run `crucible init my-test.yaml`, edit the experiment, and wr
 | Resources per VM | 2 CPUs, 4 GiB RAM |
 | Agent timeout | 6 hours per producer and judge, as a safety net |
 
+VMs have no graphics card: 3D pages and renders run on the CPU, so [very heavy GPU work is a poor fit](docs/runtime.md#no-graphics-card).
+
 A ten-arm test queues the remaining arms without starting extra VMs. For tiny writing or SVG tasks, you can set smaller VM resources in the experiment YAML:
 
 ```yaml

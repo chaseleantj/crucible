@@ -11,6 +11,8 @@ The documentation sits next to the `crucible` executable, in `dirname "$(readlin
 
 ## Set up
 
+Before setting anything up, check whether the work needs a graphics card. Arms and the judge run in Linux VMs without one, so WebGL, Blender and local models all run on a few CPU cores. Light three.js or canvas work is fine. For very heavy GPU work, such as path-traced renders, light baking, large real-time scenes, video or model training, advise the user against Crucible: runs take hours, agents may hold back because they see their own work running slowly, and the result may not match a machine with a GPU. Say so and suggest running the comparison directly on a machine with one, or a lighter version of the task. If the user still wants the run, go ahead and repeat this limit with the result.
+
 1. Run `crucible doctor`. It checks the Harbor runtime, agent image, provider logins, and screenshot prerequisites. Follow its runtime setup instructions if needed. If a credential is missing, point the user to `CREDENTIALS.md` in the repository. If Chromium is missing, run the `npm run setup:browsers` command the check prints.
 2. Run `crucible config` to see the user's defaults (skills root, shared folders, exclusions, storage roots). An experiment only states what differs.
 3. Run `crucible init <path>` to write a starter experiment file, then edit it for the user's question:
