@@ -14,7 +14,7 @@ Claude on Bedrock or Vertex (`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`
 
 ## Codex
 
-Crucible reads the login that `codex login` wrote to `~/.codex/auth.json`, or `OPENAI_API_KEY`. It reads the current access token on every request, so when your own Codex refreshes the login, runs pick that up. The agent's copy of `auth.json` holds only stand-ins, with no refresh token. If the access token would expire before an agent's timeout, `crucible start` says so: run any `codex` command to refresh it.
+Crucible reads the login that `codex login` wrote to `~/.codex/auth.json`, or `OPENAI_API_KEY`. It reads the current access token on every request, so when your own Codex refreshes the login, runs pick that up. The agent's copy of `auth.json` holds only stand-ins, with no refresh token. If the access token would expire within about two hours, or before a shorter timeout, `crucible start` says so: run any `codex` command to refresh it.
 
 ## Cursor
 

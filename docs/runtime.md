@@ -6,8 +6,7 @@
 | Active VMs (`runtime.concurrency`) | 2 | Shared across Crucible processes under the same macOS user |
 | CPUs (`runtime.cpus`) | 2 | Per active VM |
 | Memory (`runtime.memoryMb`) | 4096 MiB (4 GiB) | Per active VM |
-| Producer timeout | 120 minutes | Per producer |
-| Judge timeout | 30 minutes | Per judge |
+| Agent timeout | 6 hours | Per producer and per judge; only catches an agent that has gone wrong |
 
 A ten-arm experiment still runs at most two arms at once with these defaults. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. A free slot goes to a waiting judge first, then to the waiting arm with the longest [`estimate`](experiments.md#estimates), across every run on the Mac. Guests are deleted after output collection. While a run is at work, `crucible status` lists the guests holding a slot and those waiting for one, in the order they get it; a producer still waiting reads `waiting for a guest slot`. Queue, boot, and setup time are excluded from reported agent time.
 

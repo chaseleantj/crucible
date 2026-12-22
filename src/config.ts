@@ -12,8 +12,8 @@ import { slug } from "./slug.js";
 import { loadUserConfig, type UserConfig } from "./user-config.js";
 import { AGENTS, type AgentIdentity, type AgentName, type ArmConfig, type ArmOverride, type ExperimentConfig, type JudgeConfig, type ProducerConfig, type McpServerConfig, type RuntimeConfig, type SkillEnvironment, type SkillsConfig } from "./types.js";
 
-const DEFAULT_PRODUCER_TIMEOUT = "120m";
-const DEFAULT_JUDGE_TIMEOUT = "30m";
+/** Only catches an agent that has gone wrong, so it sits far above any real run. Producers and the judge share it. */
+const DEFAULT_TIMEOUT = "6h";
 /** What `judge:` says to run the outputs without a judgment. */
 const NO_JUDGE = "none";
 export const MAX_ARMS = 10;
@@ -198,7 +198,7 @@ function parseJudge(value: unknown, baseDir: string): JudgeConfig | null {
   if (value === undefined) throw new UserError(`judge must be a judge block with a rubric, or "${NO_JUDGE}" to run without a judgment`);
   const judge = requireObject(value, "judge");
   return {
-    ...parseProducer(judge, "judge", baseDir, DEFAULT_JUDGE_TIMEOUT, JUDGE_KEYS),
+    ...parseProducer(judge, "judge", baseDir, JUDGE_KEYS),
     rubric: resolvePath(requireString(judge.rubric, "judge.rubric"), baseDir),
     ...(judge.references === undefined ? {} : { references: resolvePath(requireString(judge.references, "judge.references"), baseDir) }),
   };
@@ -455,7 +455,7 @@ function parseEnvironment(value: unknown, label: string, protectCredentials = fa
     .map(([name, item]) => [name, requireString(item, `${label}.${name}`)]));
 }
 
-function parseProducer(value: ObjectValue, label: string, baseDir: string, defaultTimeout = DEFAULT_PRODUCER_TIMEOUT, allowed = PRODUCER_KEYS): ProducerConfig {
+function parseProducer(value: ObjectValue, label: string, baseDir: string, allowed = PRODUCER_KEYS): ProducerConfig {
   const unknown = Object.keys(value).filter((key) => !allowed.has(key));
   if (unknown.length > 0) {
     const replaced = unknown.filter((key) => key === "control" || key === "treatment");
@@ -468,7 +468,7 @@ function parseProducer(value: ObjectValue, label: string, baseDir: string, defau
     agent: agent!,
     ...override,
     ...(setup ? { setup: [setup] } : {}),
-    timeoutMs: parseDuration(optionalString(value.timeout, `${label}.timeout`) ?? defaultTimeout, `${label}.timeout`),
+    timeoutMs: parseDuration(optionalString(value.timeout, `${label}.timeout`) ?? DEFAULT_TIMEOUT, `${label}.timeout`),
   };
 }
 
@@ -481,7 +481,7 @@ function armsReplaced(fields: string[]): UserError {
 export function parseDuration(value: string, label = "duration"): number {
   const match = /^(\d+)(ms|s|m|h)$/.exec(value.trim());
   if (!match) {
-    throw new UserError(`${label} must use ms, s, m, or h, for example 120m`);
+    throw new UserError(`${label} must use ms, s, m, or h, for example 6h`);
   }
   const amount = Number(match[1]);
   const unit = match[2];

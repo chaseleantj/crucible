@@ -34,7 +34,7 @@ task: Improve the project and run its normal checks.
 
 producer:
   agent: claude # claude, codex, or cursor; the default for arms that do not name their own
-  timeout: 120m
+  # timeout: 6h   # the default, a safety net for an agent that hangs; the judge has the same
 
 skills:
   # realistic: the ordinary skills and shared guidance folders every session has.
@@ -64,7 +64,6 @@ runtime:
 #               # pages, and report what they cost, with nothing scored or ranked
 judge:
   agent: claude
-  timeout: 30m
   rubric: ./rubric.md
 
 # archive: false keeps the finished run out of the archive; `crucible run --no-archive` does it once.

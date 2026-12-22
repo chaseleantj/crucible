@@ -40,7 +40,7 @@ producer:
   agent: claude # claude, codex, or cursor; all support frozen subagents
   model: <producer-model>
   effort: high
-  timeout: 120m
+  timeout: 6h                  # the default: a safety net for an agent that hangs, not a target
 
 skills:
   environment: realistic # realistic or clean; the default for arms that do not set their own
@@ -62,7 +62,7 @@ judge:                         # `judge: none` instead of this block runs the ar
   agent: claude
   model: <judge-model>
   effort: high
-  timeout: 30m
+  timeout: 6h                  # the default
   rubric: ./rubric.md
   references: ./references   # optional folder only the judge sees, such as reference pictures
 

@@ -17,16 +17,28 @@ The documentation sits next to the `crucible` executable, in `dirname "$(readlin
    - The arms. The first is the one the others are compared against. Vary one thing per arm: a candidate skill, a `producer` override (model, effort, or agent), an `environment`, or a tool (`settings`, `env`, `setup`, `mcpServers`).
    - An `estimate` per arm, such as `40m`, when there are more arms than `runtime.concurrency` or another run is at work. Longer arms start first. Base it on earlier runs of similar arms when there are any.
    - An explicit `source.include` allowlist.
-   - The same agent, model, effort, and timeout for every arm, unless that is the variable. An arm that changes agent also sets a model and effort that agent accepts.
+   - The same agent, model and effort for every arm, unless that is the variable. An arm that changes agent also sets a model and effort that agent accepts.
+   - No `timeout`, unless the user asks for one. The 6h default is a safety net for an agent that hangs, and a shorter one cuts off good work.
    - A rubric written before any producer starts, and a judge. Use `judge: none` only when the user wants to see the outputs without a ranking.
 
 Keep the task as plain as the user's own request. A task that spells out quality criteria measures the prompt, not the skill. VM isolation is required; `sandbox: false` is rejected. Native automatic permission review is enabled. Tasks and setup commands run on Linux, so do not depend on host executables or host `node_modules`. Never modify or move the live candidate; the runner works from copies.
 
 If `prepare` stops because a baseline skill or project file names a candidate, add that skill to `skills.exclude` or trim `source.include`, then prepare again.
 
+## Show the configuration
+
+Nothing starts before the user has seen every setting. Run `crucible prepare <experiment.yaml>`, which freezes the inputs without starting an agent, then read `resolved-config.json` in the run directory, the rubric, and the frozen candidates. Print all of it in a message, since the user may not see tool output:
+
+- each arm: its label, its full prompt word for word, agent, model, effort, skill environment, the skills and subagents it gets, estimate, and any settings, variables, setup command, MCP servers, or input files;
+- the judge: agent, model, effort, and the full rubric with its weights;
+- every limit: the producer and judge timeouts, and any time budget, round limit, or stopping rule inside a prompt, skill, or subagent definition. Read those files for them; the config does not show them;
+- the source files, concurrency, CPUs, memory, series, archive, and cleanup.
+
+Mark each value as the user's, a default, or your choice, and list your choices first with a reason each. Point out where one instruction overrides or conflicts with another. Then wait for the user's go-ahead, unless they have already told you to start without it. If a setting changes afterwards, print what changed before starting.
+
 ## Run and watch
 
-Start `crucible run <experiment.yaml> --detach`. It prepares the run, prints the run ID and a log path, and returns; a background process then runs the producers, judges, reports, and archives. Always detach: the agents' credentials go through the runner process, so a runner tied to your session would fail every producer when the session ends. If the run does not start, read the log it printed.
+Start `crucible run <run-id> --detach` with the prepared run. It prints a log path and returns; a background process then runs the producers, judges, reports, and archives. Always detach: the agents' credentials go through the runner process, so a runner tied to your session would fail every producer when the session ends. If the run does not start, read the log it printed.
 
 Then run `crucible status <run-id> --wait` in the background. It prints nothing until the run ends or an agent stalls, then prints the status and how long it waited, and exits 1 when the run failed, stopped, died or stalled. Tell the user what it printed, with the times it measured and never an estimate. If it returned for a stall, say which arm and wait again: the second wait sits through that stall to the end. Do not write a polling loop of your own. A run passes through moments with no agent at work that are not its end, such as the gap between the producers and the judge, and `--wait` knows them.
 

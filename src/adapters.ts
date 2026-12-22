@@ -137,12 +137,16 @@ const brokerLog = (runtimeDir: string) => join(runtimeDir, "credential-broker.lo
 /**
  * A login token the CLI refreshes itself has to outlast the agent: the broker
  * reads the current one on every request, but only the user's own CLI can
- * renew it.
+ * renew it. The timeout is a safety net far longer than most runs, so a token
+ * good for LASTING_MS is enough: asking for the whole timeout would refuse a
+ * login its CLI does not yet consider worth refreshing.
  */
-function requireLasting(token: string, timeoutMs: number, renew: string): void {
+const LASTING_MS = 2 * 3_600_000;
+
+export function requireLasting(token: string, timeoutMs: number, renew: string): void {
   const left = secondsLeft(token);
-  if (left !== null && left < timeoutMs / 1000 + 300) {
-    throw new UserError(`${renew} Its login token ${left <= 0 ? "has expired" : `expires in ${Math.max(1, Math.round(left / 60))} minutes`}, before this agent's timeout.`);
+  if (left !== null && left < Math.min(timeoutMs, LASTING_MS) / 1000 + 300) {
+    throw new UserError(`${renew} Its login token ${left <= 0 ? "has expired" : `expires in ${Math.max(1, Math.round(left / 60))} minutes`}, which is too soon for this run.`);
   }
 }
 

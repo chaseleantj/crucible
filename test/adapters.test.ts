@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { AUTH_ENVIRONMENT, adapterFor, armEnvironment, authProblem, scrubbedEnvironment, setClaudeTokenReader, writeSubagentPlugin } from "../src/adapters.js";
+import { AUTH_ENVIRONMENT, adapterFor, armEnvironment, authProblem, requireLasting, scrubbedEnvironment, setClaudeTokenReader, writeSubagentPlugin } from "../src/adapters.js";
+import { standInToken } from "../src/credentials.js";
 import { readJson } from "../src/json.js";
 import { subagentLoader } from "../src/subagents.js";
 import { setEnvironment } from "./support/environment.js";
@@ -261,4 +262,12 @@ test("Codex collaboration calls are recorded as tool calls that say who they rea
   assert.equal(spawned?.kind, "tool.finished");
   assert.equal(spawned?.nativeId, "item_9");
   assert.equal(spawned?.summary, "collab spawn_agent; receivers child-1; states child-1=running; prompt Review output.html independently");
+});
+
+test("a login token has to last two hours, not the whole six-hour safety net", () => {
+  const lasting = (minutes: number) => standInToken({ exp: Math.floor(Date.now() / 1000) + minutes * 60 }, "x");
+  const sixHours = 6 * 3_600_000;
+  assert.doesNotThrow(() => requireLasting(lasting(180), sixHours, "Renew."));
+  assert.throws(() => requireLasting(lasting(60), sixHours, "Renew."), /expires in \d+ minutes/);
+  assert.doesNotThrow(() => requireLasting(lasting(60), 30 * 60_000, "Renew."));
 });

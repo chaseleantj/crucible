@@ -64,7 +64,8 @@ test("arms can differ in producer model instead of a candidate skill", async (t)
   await write("[{producer: {model: small}}, {producer: {model: large}}]");
   const config = await loadConfig(join(root, "experiment.yaml"));
   assert.deepEqual(config.arms.map((arm) => arm.candidate), [undefined, undefined]);
-  assert.deepEqual(producerFor(config.producer, config.arms[0]!), { agent: "claude", effort: "high", model: "small", timeoutMs: 7_200_000 });
+  assert.deepEqual(producerFor(config.producer, config.arms[0]!), { agent: "claude", effort: "high", model: "small", timeoutMs: 21_600_000 });
+  assert.equal(config.judge!.timeoutMs, 21_600_000);
   assert.equal(producerFor(config.producer, config.arms[1]!).model, "large");
   const run = await prepareRun(config, paths);
   for (const producerId of Object.keys(run.assignment.arms)) {

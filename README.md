@@ -123,7 +123,7 @@ For a custom test, run `crucible init my-test.yaml`, edit the experiment, and wr
 | Arms per experiment | 1–10 |
 | Active VMs | 2, shared across Crucible processes |
 | Resources per VM | 2 CPUs, 4 GiB RAM |
-| Agent timeouts | 120 minutes per producer; 30 minutes for the judge |
+| Agent timeout | 6 hours per producer and judge, as a safety net |
 
 A ten-arm test queues the remaining arms without starting extra VMs. For tiny writing or SVG tasks, you can set smaller VM resources in the experiment YAML:
 
