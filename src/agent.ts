@@ -10,7 +10,7 @@ import type { NormalizedEvent, ProducerConfig, ResolvedRun } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
-export const BROWSER_MEMORY_GUIDANCE = "Run browser captures sequentially and close each browser before opening the next. All processes share one VM memory limit; parallel software-rendered 3D captures can exhaust it.";
+export const GUEST_GUIDANCE = "Stop every server and other background process you started before you give your final answer. Run browser captures sequentially and close each browser before opening the next. All processes share one VM memory limit; parallel software-rendered 3D captures can exhaust it.";
 
 export interface AgentExecutionOptions {
   run: ResolvedRun;
@@ -172,7 +172,7 @@ export async function executeAgent(options: AgentExecutionOptions): Promise<Agen
     const exit = await options.session.execute({
       command: command.binary, args, cwd,
       env: guestEnvironment(armEnvironment(command.env, config.env), options.directory),
-      stdin: command.stdin, timeoutMs: config.timeoutMs,
+      stdin: command.stdin, timeoutMs: config.timeoutMs, endWithServers: adapter.waitsForServers,
       onStdout: async (chunk) => {
         pending += chunk;
         const lines = pending.split("\n");
@@ -188,7 +188,7 @@ export async function executeAgent(options: AgentExecutionOptions): Promise<Agen
     if (exit.memory) await writeJson(join(options.logDir, "memory.json"), exit.memory);
     const outOfMemory = memoryFailure(exit.memory);
     if (outOfMemory) terminalSummary = outOfMemory;
-    const completedAt = new Date().toISOString();
+    const completedAt = new Date(Date.now() - (exit.idleMs ?? 0)).toISOString();
     return {
       succeeded: exit.code === 0 && !exit.timedOut && !outOfMemory && terminalEvent && !mcpFailed,
       pid, startedAt, completedAt, exitCode: exit.code, signal: null,

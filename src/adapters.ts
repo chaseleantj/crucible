@@ -36,6 +36,8 @@ export interface AdapterCommand {
 
 export interface AgentAdapter {
   name: AgentName;
+  /** Its CLI stays open after the final answer for as long as a server it started runs. */
+  waitsForServers: boolean;
   prepare(context: AdapterContext): Promise<AdapterCommand>;
   parseEvent(line: string, producerId: string): NormalizedEvent[];
   /** The agent's own usage, read from everything it wrote to stdout, or null when it reported none. */
@@ -285,6 +287,7 @@ async function guestBroker(context: AdapterContext, options: Parameters<typeof s
 
 const claudeAdapter: AgentAdapter = {
   name: "claude",
+  waitsForServers: true,
   async prepare(context) {
     const binary = "claude";
     const subagents = await frozenSubagents(context.producerDir);
@@ -434,6 +437,8 @@ export function codexMcpArguments(config: ProducerConfig): string[] {
 
 const codexAdapter: AgentAdapter = {
   name: "codex",
+  // `codex exec` shuts down as soon as its turn completes.
+  waitsForServers: false,
   async prepare(context) {
     const subagents = await frozenSubagents(context.producerDir);
     const binary = "codex";
@@ -553,6 +558,7 @@ async function codexAccess(env: NodeJS.ProcessEnv, codexHome: string, context: A
 
 const cursorAdapter: AgentAdapter = {
   name: "cursor",
+  waitsForServers: false,
   async prepare(context) {
     const subagents = await frozenSubagents(context.producerDir);
     const binary = "cursor-agent";

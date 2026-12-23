@@ -82,6 +82,33 @@ test("guest OOM overrides native success and timeout while persisting kernel mem
   assert.ok(result.usage, "reported usage survives the failed run");
 });
 
+test("only Claude Code is ended with its leftover servers, and the idle wait is left out of its time", async (t) => {
+  const directory = await tempDirectory(t);
+  setEnvironment(t, { ANTHROPIC_API_KEY: "private-test-provider-key", OPENAI_API_KEY: "private-test-provider-key" });
+  const idleMs = 3_600_000;
+  for (const [agent, line] of [["claude", '{"type":"result","subtype":"success","is_error":false}'], ["codex", '{"type":"turn.completed"}']] as const) {
+    let execution: HarborCommand | undefined;
+    const session = {
+      pid: process.pid, forwardPort: async (port: number) => port, upload: async () => {},
+      execute: async (command: HarborCommand) => {
+        execution = command;
+        await command.onStdout?.(`${line}\n`);
+        return { code: 0, stdout: "", stderr: "", timedOut: false, ...(command.endWithServers ? { idleMs } : {}) };
+      },
+    } as unknown as HarborSession;
+    const before = Date.now();
+    const result = await executeAgent({
+      run: {} as ResolvedRun, id: "p-test", directory, cwd: directory, runtimeDir: join(directory, ".runtime"),
+      logDir: join(directory, agent), prompt: "Draw", config: { agent, timeoutMs: 1000 }, session,
+    });
+    assert.equal(execution?.endWithServers, agent === "claude");
+    assert.equal(result.succeeded, true);
+    assert.equal(result.timedOut, false);
+    const completed = Date.parse(result.completedAt) + (agent === "claude" ? idleMs : 0);
+    assert.ok(completed >= before && completed <= Date.now(), "completion is when the agent answered");
+  }
+});
+
 test("Cursor model discovery receives only the broker stand-in through native Linux token auth", async (t) => {
   const directory = await tempDirectory(t, "crucible-cursor-guest-");
   setEnvironment(t, { HOME: directory });

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { assertGuestCompatible } from "./config.js";
-import { BROWSER_MEMORY_GUIDANCE, executeAgent, type AgentExecutionResult } from "./agent.js";
+import { GUEST_GUIDANCE, executeAgent, type AgentExecutionResult } from "./agent.js";
 import { memoryFailure } from "./harbor.js";
 import { collectAgentOutput } from "./recovery.js";
 import { UserError, errorMessage } from "./errors.js";
@@ -225,7 +225,7 @@ export function judgePrompt(
     "",
     `Read the rubric at ${join(judgeDir, ".context", "rubric.md")}.`,
     ...(run.config.judge?.references ? [`The reference material the rubric refers to is at ${join(judgeDir, ".context", "references")}. No output has seen it.`] : []),
-    BROWSER_MEMORY_GUIDANCE,
+    GUEST_GUIDANCE,
     `The original input every output started from is at ${join(judgeDir, "input", "source")}. Use it to verify changes and factual claims; it is not another competing output.`,
     ...letters.map((letter) => `Output ${letter} is at ${join(judgeDir, "input", letter)}.`),
     ...served.map((output) => `Output ${output.name} is already served as static files at ${output.url} (its folder is the site root).`),

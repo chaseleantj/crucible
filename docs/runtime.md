@@ -41,6 +41,14 @@ Failed execution triggers partial-output collection before VM cleanup. A `recove
 
 Log-read transport timeouts have bounded retries; they are separate from the producer's time budget and from confirmed OOM. If a VM is still present, `container logs --boot <name>` exposes its kernel log. Memory increases are never automatic: adjust the experiment's resources and prepare a new run so its recorded configuration describes the comparison accurately.
 
+### Servers left running
+
+Claude Code stays open after its final answer while a command it started in the background still runs, and takes another turn when that command ends. A forgotten dev server would hold it open for up to two hours, Claude Code's own limit. So Crucible ends Claude Code once its last event has been a successful result, and every background command left has been an idle server, for 60 seconds. An idle server listens on a TCP port, has no open connections and uses almost no CPU. The agent counts as complete, its outputs are collected as usual, its reported time stops at the answer, and `stderr.log` in its log directory says what happened.
+
+Everything else is waited for: a background subagent, a build, a file watcher that listens on no port, or a script running beside its own server. The events do not say whether a command is a server, so one case can be misjudged: a script that opens a port itself and then does nothing for a minute before it goes on. Its files are kept, but the agent does not get the turn that would have followed.
+
+`codex exec` exits when its turn completes, so it does not need this. Cursor is not covered: a server it leaves running may hold it open until the timeout. Producers and judges are all told to stop what they started before they answer.
+
 ### Infrastructure failures
 
 A producer the environment failed, rather than its own work, is relaunched once, automatically. The runner waits at least 60 seconds, then until the Mac can reach the network again, for up to 15 minutes more; `crucible status` shows the producer as relaunching. The relaunch is the same one `crucible start` does: a fresh workspace from the frozen copies and a fresh guest. Stopping the run during the wait cancels the relaunch. These count as the environment's failures:

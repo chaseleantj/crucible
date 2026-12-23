@@ -35,6 +35,8 @@ export interface HarborCommand {
   env?: Record<string, string>;
   stdin?: string;
   timeoutMs?: number;
+  /** End Claude Code once it has answered and only servers it started keep it open; runtime/leftovers.py decides. */
+  endWithServers?: boolean;
   signal?: AbortSignal;
   onStdout?: (chunk: string) => void | Promise<void>;
   onStderr?: (chunk: string) => void | Promise<void>;
@@ -45,6 +47,8 @@ export interface HarborResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  /** How long the command sat idle after its final answer, when `endWithServers` ended it. */
+  idleMs?: number;
   memory?: GuestMemory;
 }
 

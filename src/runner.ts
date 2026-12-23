@@ -3,7 +3,7 @@ import { basename, join } from "node:path";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { authProblem, prepareRuntimeDirectories } from "./adapters.js";
-import { BROWSER_MEMORY_GUIDANCE, executeAgent, holdSystemAwake, processMatches, processStartTime, runSetup, terminateProcessGroup, type AgentExecutionResult } from "./agent.js";
+import { GUEST_GUIDANCE, executeAgent, holdSystemAwake, processMatches, processStartTime, runSetup, terminateProcessGroup, type AgentExecutionResult } from "./agent.js";
 import { auditRun } from "./audit.js";
 import { armChanges, recordBaseline } from "./baseline.js";
 import { armFor, assertGuestCompatible, producerFor, runtimeFor, taskFor } from "./config.js";
@@ -471,7 +471,7 @@ async function producerPrompt(run: ResolvedRun, producerId: string): Promise<str
     taskFor(run.config, armFor(run.config, run.assignment.arms[producerId]!)),
     "",
     "You start in /workspace/source. Work only inside it; do not modify files outside that directory.",
-    BROWSER_MEMORY_GUIDANCE,
+    GUEST_GUIDANCE,
     "",
     "Project instructions:",
     projectInstructions || "No project instructions were selected.",

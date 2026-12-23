@@ -315,35 +315,46 @@ print(json.dumps({{'limitBytes': limit}}))
 """
 
 
-def execution_script(directory, cgroup, command, timeout, env):
+def execution_script(directory, cgroup, command, timeout, env, end_with_servers=False):
     agent_env = shlex.join(["/usr/bin/env", *[f"{key}={value}" for key, value in env.items()], "bash", "-c", command])
     restricted = "exec /usr/bin/setpriv --reuid=1000 --regid=1000 --init-groups --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs " + agent_env
     enter = f"echo $$ >{cgroup}/cgroup.procs || exit 125; test ! -e {directory}/cancelled || exit 125; " + restricted
     return f"""import json, os, signal, subprocess
 from pathlib import Path
+{(RUNTIME / "leftovers.py").read_text()}
 root = Path({directory!r})
 group = Path({cgroup!r})
-timed_out = False
+timed_out = only_servers_left = False
 with (root / 'stdin').open('rb') as stdin, (root / 'stdout').open('wb') as stdout, (root / 'stderr').open('wb') as stderr:
     child = subprocess.Popen(['/bin/bash', '-c', {enter!r}], stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True)
+    leftovers = LeftoverServers(root / 'stdout') if {end_with_servers!r} else None
     try:
-        code = child.wait(timeout={timeout!r})
-    except subprocess.TimeoutExpired:
-        timed_out = True
         try:
-            os.killpg(child.pid, signal.SIGTERM)
-            child.wait(timeout=3)
-        except (ProcessLookupError, subprocess.TimeoutExpired):
-            pass
+            if leftovers:
+                only_servers_left = leftovers.wait(child, {timeout!r})
+            else:
+                child.wait(timeout={timeout!r})
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        if timed_out or only_servers_left:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+                child.wait(timeout=3)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                pass
     finally:
         # Kill the entire workload, including detached grandchildren.
         (group / 'cgroup.kill').write_text('1')
         # A very short deadline can expire before the child enters its cgroup.
         child.kill()
         code = child.wait()
+    if only_servers_left:
+        code = 0
+        stderr.write(b'Crucible ended the agent after its final answer: only servers it had left running kept it open.\\n')
+idle = {{'idleMs': round((time.monotonic() - leftovers.answered_at) * 1000)}} if only_servers_left else {{}}
 events = dict(line.split() for line in (group / 'memory.events').read_text().splitlines())
 oom = int(events['oom_kill']) > 0
-(root / 'result').write_text(json.dumps({{'code': 128 - code if code < 0 else code, 'timedOut': timed_out and not oom, 'memory': {{'limitBytes': int((group / 'memory.max').read_text()), 'peakBytes': int((group / 'memory.peak').read_text()), 'oomKilled': oom}}}}))
+(root / 'result').write_text(json.dumps({{'code': 128 - code if code < 0 else code, 'timedOut': timed_out and not oom, **idle, 'memory': {{'limitBytes': int((group / 'memory.max').read_text()), 'peakBytes': int((group / 'memory.peak').read_text()), 'oomKilled': oom}}}}))
 """
 
 
@@ -470,7 +481,7 @@ class Worker:
         command = shlex.join([request["command"], *args]) if args is not None else request["command"]
         timeout = request.get("timeoutMs", 3600000) / 1000
         command_env = {"HOME": "/home/agent", **request.get("env", {})}
-        script = execution_script(directory, cgroup, command, timeout, command_env)
+        script = execution_script(directory, cgroup, command, timeout, command_env, request.get("endWithServers", False))
         run = asyncio.create_task(self.environment.exec("/usr/bin/python3 -I -c " + shlex.quote(script), cwd=request.get("cwd", GUEST_WORKSPACE), user="root"))
         offsets = {"stdout": 0, "stderr": 0}
         outputs = {"stdout": [], "stderr": []}

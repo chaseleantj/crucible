@@ -37,6 +37,7 @@
     "CREDENTIALS.md",
     "runtime/worker.py",
     "runtime/relay.py",
+    "runtime/leftovers.py",
     "runtime/setup.sh",
     "runtime/Dockerfile",
     "runtime/requirements.txt",
