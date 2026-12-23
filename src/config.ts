@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { totalmem } from "node:os";
 import { basename, dirname, extname, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { BROKER_ENVIRONMENT_VARIABLES, ISOLATION_VARIABLES } from "./adapters.js";
@@ -21,7 +22,10 @@ export const MAX_ARMS = 10;
 export const MIN_ARMS = 1;
 const TOP_LEVEL_KEYS = new Set(["name", "series", "arms", "source", "task", "producer", "skills", "subagents", "runtime", "sandbox", "judge", "archive", "cleanup"]);
 const ARM_KEYS = new Set(["label", "candidate", "producer", "environment", "reuse", "task", "inputs", "estimate"]);
-const DEFAULT_RUNTIME: RuntimeConfig = { concurrency: 2, cpus: 2, memoryMb: 4096 };
+const RUNTIME_KEYS = ["concurrency", "cpus", "memoryMb"] as const;
+const DEFAULT_CPUS = 2;
+/** Twice the 1.4 GB that producers and judges have peaked at on pages, documents and light three.js work. */
+const DEFAULT_MEMORY_MB = 3072;
 /** What a judge block may set; the producer block adds the overrides an arm can also carry. */
 const JUDGE_KEYS = new Set(["agent", "model", "effort", "timeout", "rubric", "references"]);
 const OVERRIDE_KEYS = new Set(["agent", "model", "effort", "settings", "env", "setup", "mcpServers"]);
@@ -119,21 +123,31 @@ export function assertGuestCompatible(sandbox: boolean, nodeModules: string | nu
 
 function parseRuntime(value: unknown): RuntimeConfig {
   const runtime = optionalObject(value, "runtime");
-  const unknown = Object.keys(runtime).filter((key) => !Object.hasOwn(DEFAULT_RUNTIME, key));
+  const unknown = Object.keys(runtime).filter((key) => !(RUNTIME_KEYS as readonly string[]).includes(key));
   if (unknown.length) throw new UserError(`runtime may only set concurrency, cpus, memoryMb, not ${unknown.join(", ")}`);
-  const parsed = { ...DEFAULT_RUNTIME };
-  for (const key of Object.keys(DEFAULT_RUNTIME) as Array<keyof RuntimeConfig>) {
+  const parsed: Partial<RuntimeConfig> = {};
+  for (const key of RUNTIME_KEYS) {
     const item = runtime[key];
     if (item === undefined) continue;
     if (typeof item !== "number" || !Number.isSafeInteger(item) || item < 1) throw new UserError(`runtime.${key} must be a positive integer`);
     parsed[key] = item;
   }
-  return parsed;
+  return withRuntimeDefaults(parsed);
+}
+
+function withRuntimeDefaults(set: Partial<RuntimeConfig> = {}): RuntimeConfig {
+  const memoryMb = set.memoryMb ?? DEFAULT_MEMORY_MB;
+  return { concurrency: set.concurrency ?? defaultConcurrency(memoryMb), cpus: set.cpus ?? DEFAULT_CPUS, memoryMb };
+}
+
+/** As many guests as fit in half of the Mac's memory, which leaves the other half for macOS and other apps. */
+export function defaultConcurrency(memoryMb: number, totalBytes: number = totalmem()): number {
+  return Math.max(1, Math.floor(totalBytes / 2 / 1024 ** 2 / memoryMb));
 }
 
 /** Old records use the same runtime defaults when explicitly resumed. */
 export function runtimeFor(config: Pick<ExperimentConfig, "runtime">): RuntimeConfig {
-  return config.runtime ?? { ...DEFAULT_RUNTIME };
+  return config.runtime ?? withRuntimeDefaults();
 }
 
 export function taskFor(config: Pick<ExperimentConfig, "task">, arm: Pick<ArmConfig, "task">): string {

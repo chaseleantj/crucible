@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { HarborSession, guestSlots } from "../src/harbor.js";
-import { loadConfig, runtimeFor } from "../src/config.js";
+import { defaultConcurrency, loadConfig, runtimeFor } from "../src/config.js";
 import { prepareRun } from "../src/prepare.js";
 import { tempDirectory } from "./support/files.js";
 
@@ -59,7 +59,7 @@ test("guest runtime defaults are explicit and legacy host execution is rejected"
   const paths = { runRoot: join(root, "runs"), tempRoot: join(root, "temp"), archiveRoot: join(root, "archive") };
   const defaults = await load();
   assert.equal(defaults.sandbox, true);
-  assert.deepEqual(runtimeFor(defaults), { concurrency: 2, cpus: 2, memoryMb: 4096 });
+  assert.deepEqual(runtimeFor(defaults), { concurrency: defaultConcurrency(3072), cpus: 2, memoryMb: 3072 });
   assert.deepEqual(runtimeFor(await load({ runtime: { concurrency: 1, memoryMb: 2048 } })), { concurrency: 1, cpus: 2, memoryMb: 2048 });
   await assert.rejects(load({ sandbox: false }), /no host execution fallback/);
   await assert.rejects(load({ runtime: { cpus: 0 } }), /positive integer/);
@@ -76,4 +76,12 @@ test("waiting guests are listed in the order they get a slot", async (t) => {
     writeFile(join(directory, `waiting-${name}.json`), JSON.stringify({ name, pid: process.pid, label: name, priority, since }));
   await Promise.all([ticket("short", 10, 1), ticket("long-late", 40, 3), ticket("long-early", 40, 2)]);
   assert.deepEqual(guestSlots(directory).waiting.map((guest) => guest.name), ["long-early", "long-late", "short"]);
+});
+
+test("the default number of guests fills half of the Mac's memory", () => {
+  const gib = 1024 ** 3;
+  assert.equal(defaultConcurrency(3072, 24 * gib), 4);
+  assert.equal(defaultConcurrency(3072, 48 * gib), 8);
+  assert.equal(defaultConcurrency(8192, 24 * gib), 1);
+  assert.equal(defaultConcurrency(8192, 8 * gib), 1);
 });

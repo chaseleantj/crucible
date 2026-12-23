@@ -56,9 +56,9 @@ subagents:
 
 # Every arm and judge runs in a fresh Linux guest. Capacity is shared across runs.
 runtime:
-  concurrency: 2
+  # concurrency: 4   # default: as many as fit in half of the Mac's memory
   cpus: 2
-  memoryMb: 4096
+  memoryMb: 3072
 
 # judge: none   # instead of the block below: produce the arms, let the runner capture their
 #               # pages, and report what they cost, with nothing scored or ranked

@@ -121,15 +121,14 @@ For a custom test, run `crucible init my-test.yaml`, edit the experiment, and wr
 | Setting | Default |
 | --- | --- |
 | Arms per experiment | 1–10 |
-| Active VMs | 2, shared across Crucible processes |
-| Resources per VM | 2 CPUs, 4 GiB RAM |
+| Active VMs | As many as fit in half of the Mac's memory, shared across Crucible processes: 4 on a 24 GB Mac, 8 on 48 GB |
+| Resources per VM | 2 CPUs, 3 GiB RAM |
 | Agent timeouts | 120 minutes per producer; 30 minutes for the judge |
 
-A ten-arm test queues the remaining arms without starting extra VMs. For tiny writing or SVG tasks, you can set smaller VM resources in the experiment YAML:
+A ten-arm test queues the remaining arms without starting extra VMs. For tiny writing or SVG tasks, you can set smaller VMs in the experiment YAML, and more of them run at once:
 
 ```yaml
 runtime:
-  concurrency: 2
   cpus: 1
   memoryMb: 2048
 ```

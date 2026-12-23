@@ -3,28 +3,28 @@
 | Setting | Default or limit | Scope |
 | --- | --- | --- |
 | Arms per experiment | 1–10 | Includes the reference arm |
-| Active VMs (`runtime.concurrency`) | 2 | Shared across Crucible processes under the same macOS user |
+| Active VMs (`runtime.concurrency`) | As many as fit in half of the Mac's memory, at least 1 | Shared across Crucible processes under the same macOS user |
 | CPUs (`runtime.cpus`) | 2 | Per active VM |
-| Memory (`runtime.memoryMb`) | 4096 MiB (4 GiB) | Per active VM |
+| Memory (`runtime.memoryMb`) | 3072 MiB (3 GiB) | Per active VM |
 | Producer timeout | 120 minutes | Per producer |
 | Judge timeout | 30 minutes | Per judge |
 
-A ten-arm experiment still runs at most two arms at once with these defaults. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. A free slot goes to a waiting judge first, then to the waiting arm with the longest [`estimate`](experiments.md#estimates), across every run on the Mac. Guests are deleted after output collection. While a run is at work, `crucible status` lists the guests holding a slot and those waiting for one, in the order they get it; a producer still waiting reads `waiting for a guest slot`. Queue, boot, and setup time are excluded from reported agent time.
+With these defaults, a Mac with 24 GB of memory runs 4 VMs at once and one with 48 GB runs 8. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. A free slot goes to a waiting judge first, then to the waiting arm with the longest [`estimate`](experiments.md#estimates), across every run on the Mac. Guests are deleted after output collection. While a run is at work, `crucible status` lists the guests holding a slot and those waiting for one, in the order they get it; a producer still waiting reads `waiting for a guest slot`. Queue, boot, and setup time are excluded from reported agent time.
 
 Set resources in the **experiment YAML**, independently of the number of arms:
 
 ```yaml
 runtime:
-  concurrency: 2
+  concurrency: 4
   cpus: 2
-  memoryMb: 4096
+  memoryMb: 3072
 ```
 
-Omitted fields keep their defaults. These values must be positive integers; concurrency has no fixed software maximum. Simultaneous runs must agree on concurrency, and a conflicting setting is rejected while slots are occupied. Two default VMs have 8 GiB of configured guest memory in total, plus host overhead.
+Omitted fields keep their defaults. The default concurrency is worked out from the experiment's own `memoryMb`, so a run with bigger VMs runs fewer of them. These values must be positive integers; concurrency has no fixed software maximum. Simultaneous runs must agree on concurrency, and a conflicting setting is rejected while slots are occupied. Set `concurrency` yourself when overlapping runs use different `memoryMb` values.
 
-For small tasks, `cpus: 1` and `memoryMb: 2048` may suffice. Increasing concurrency to 10 configures 40 GiB of guest memory at the default size, or 20 GiB at 2048 MiB. Allow room for macOS, other apps, and VM overhead, and measure the actual workload before increasing concurrency. Crucible does not automatically choose resources based on the task.
+For small tasks, `cpus: 1` and `memoryMb: 2048` may suffice. If you raise concurrency above the default, allow room for macOS, other apps, and VM overhead, and measure the actual workload first. Crucible does not automatically choose resources based on the task.
 
-For browser-heavy 3D tasks, start with `memoryMb: 8192` per VM. Multiple Chromium captures using software rendering can exhaust a 4 GiB guest. Producer and judge instructions ask agents to capture sequentially and close each browser before opening the next; the memory limit below is enforced even if an agent ignores that guidance.
+For browser-heavy 3D tasks, start with `memoryMb: 8192` per VM. Multiple Chromium captures using software rendering can exhaust a guest of the default size. Producer and judge instructions ask agents to capture sequentially and close each browser before opening the next; the memory limit below is enforced even if an agent ignores that guidance.
 
 ### Memory exhaustion and recovery
 
