@@ -3,31 +3,31 @@
 | Setting | Default or limit | Scope |
 | --- | --- | --- |
 | Arms per experiment | 1–10 | Includes the reference arm |
-| Active VMs (`runtime.concurrency`) | 2 | Shared across Crucible processes under the same macOS user |
+| Active VMs (`runtime.concurrency`) | As many as fit in half of the Mac's memory, at least 1 | Shared across Crucible processes under the same macOS user |
 | CPUs (`runtime.cpus`) | 2 | Per active VM |
-| Memory (`runtime.memoryMb`) | 4096 MiB (4 GiB) | Per active VM |
+| Memory (`runtime.memoryMb`) | 3072 MiB (3 GiB) | Per active VM |
 | Agent timeout | 6 hours | Per producer and per judge; only catches an agent that has gone wrong |
 
-A ten-arm experiment still runs at most two arms at once with these defaults. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. A free slot goes to a waiting judge first, then to the waiting arm with the longest [`estimate`](experiments.md#estimates), across every run on the Mac. Guests are deleted after output collection. While a run is at work, `crucible status` lists the guests holding a slot and those waiting for one, in the order they get it; a producer still waiting reads `waiting for a guest slot`. Queue, boot, and setup time are excluded from reported agent time.
+With these defaults, a Mac with 24 GB of memory runs 4 VMs at once and one with 48 GB runs 8. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. A free slot goes to a waiting judge first, then to the waiting arm with the longest [`estimate`](experiments.md#estimates), across every run on the Mac. Guests are deleted after output collection. While a run is at work, `crucible status` lists the guests holding a slot and those waiting for one, in the order they get it; a producer still waiting reads `waiting for a guest slot`. Queue, boot, and setup time are excluded from reported agent time.
 
 Set resources in the **experiment YAML**, independently of the number of arms:
 
 ```yaml
 runtime:
-  concurrency: 2
+  concurrency: 4
   cpus: 2
-  memoryMb: 4096
+  memoryMb: 3072
 ```
 
-Omitted fields keep their defaults. These values must be positive integers; concurrency has no fixed software maximum. Simultaneous runs must agree on concurrency, and a conflicting setting is rejected while slots are occupied. Two default VMs have 8 GiB of configured guest memory in total, plus host overhead.
+Omitted fields keep their defaults. The default concurrency is worked out from the experiment's own `memoryMb`, so a run with bigger VMs runs fewer of them. These values must be positive integers; concurrency has no fixed software maximum. Runs with the same concurrency share the slots. A run with a different one waits until every running VM is done. It keeps its place in the queue, and once it is next, no other VM starts before it. So set `concurrency` yourself when runs with different `memoryMb` values should overlap.
 
-For small tasks, `cpus: 1` and `memoryMb: 2048` may suffice. Increasing concurrency to 10 configures 40 GiB of guest memory at the default size, or 20 GiB at 2048 MiB. Allow room for macOS, other apps, and VM overhead, and measure the actual workload before increasing concurrency. Crucible does not automatically choose resources based on the task.
+For small tasks, `cpus: 1` and `memoryMb: 2048` may suffice. If you raise concurrency above the default, allow room for macOS, other apps, and VM overhead, and measure the actual workload first. Crucible does not automatically choose resources based on the task.
 
 ### No graphics card
 
 Guests have no access to the Mac's GPU. WebGL in Chromium uses software rendering, and tools such as Blender run on the CPU, for producers and the judge alike. Every arm has the same limit, but heavy GPU work, such as path tracing, light baking or large real-time scenes, can take hours, and pages run far slower than on a normal machine. Crucible is a poor fit for it.
 
-For browser-heavy 3D tasks, start with `memoryMb: 8192` per VM. Multiple Chromium captures using software rendering can exhaust a 4 GiB guest. Producer and judge instructions ask agents to capture sequentially and close each browser before opening the next; the memory limit below is enforced even if an agent ignores that guidance.
+For browser-heavy 3D tasks, start with `memoryMb: 8192` per VM. Multiple Chromium captures using software rendering can exhaust a guest of the default size. Producer and judge instructions ask agents to capture sequentially and close each browser before opening the next; the memory limit below is enforced even if an agent ignores that guidance.
 
 ### Memory exhaustion and recovery
 
@@ -74,3 +74,9 @@ The credential broker stays on the host. Agents receive stand-in tokens, and the
 The judge receives anonymous outputs in shuffled order. Preparation checks for explicit candidate names and copied withheld inputs; output style can still reveal a treatment. Reports reveal the arm labels after judging.
 
 `sandbox: false` is no longer supported. Remove it when migrating an older experiment. Host `nodeModules` sharing is also rejected; use a Linux setup command such as `producer: {agent: claude, setup: npm ci}` with a frozen package manifest and lockfile. Old reports and archives remain readable.
+
+## CLI versions
+
+Setup, doctor and run startup check every absolute directory on PATH for Claude Code and Codex. Crucible selects the newest stable version of each, comparing version numbers numerically. It installs the corresponding Linux npm packages in a guest image cached by version pair. A change triggers a build on first use. All guests launched by the same invocation share that image. A separate restart or judge command checks again. Each agent’s runtime.json records the actual guest versions.
+
+If a CLI is absent, its package uses npm’s latest tag at image build time. An installed CLI with no readable stable version or an unavailable matching package stops startup. Cursor stays pinned. Host binaries and credentials are never copied into the image.

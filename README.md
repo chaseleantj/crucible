@@ -37,7 +37,7 @@ Tests can produce Markdown, SVGs, web pages, slide decks, or interactive 3D scen
 
 - An Apple silicon Mac running macOS 26 or newer, Node 24+, and the [Apple Container runtime](https://github.com/apple/container) installed and started.
 - Python 3.12+ for Harbor. The setup script installs its pinned dependencies into a dedicated virtual environment.
-- A login for each provider you use. The Linux image contains the agent CLIs; host CLIs remain useful for signing in and refreshing your login. [CREDENTIALS.md](CREDENTIALS.md) covers authentication.
+- A login for each provider you use. Crucible matches the [Claude and Codex versions on your PATH](docs/runtime.md#cli-versions). [CREDENTIALS.md](CREDENTIALS.md) covers authentication.
 
 If `container system start` asks for a kernel, run `container system kernel set --recommended` and start it again.
 
@@ -121,17 +121,16 @@ For a custom test, run `crucible init my-test.yaml`, edit the experiment, and wr
 | Setting | Default |
 | --- | --- |
 | Arms per experiment | 1–10 |
-| Active VMs | 2, shared across Crucible processes |
-| Resources per VM | 2 CPUs, 4 GiB RAM |
+| Active VMs | As many as fit in half of the Mac's memory, shared across Crucible processes: 4 on a 24 GB Mac, 8 on 48 GB |
+| Resources per VM | 2 CPUs, 3 GiB RAM |
 | Agent timeout | 6 hours per producer and judge, as a safety net |
 
 VMs have no graphics card: 3D pages and renders run on the CPU, so [very heavy GPU work is a poor fit](docs/runtime.md#no-graphics-card).
 
-A ten-arm test queues the remaining arms without starting extra VMs. For tiny writing or SVG tasks, you can set smaller VM resources in the experiment YAML:
+A ten-arm test queues the remaining arms without starting extra VMs. For tiny writing or SVG tasks, you can set smaller VMs in the experiment YAML, and more of them run at once:
 
 ```yaml
 runtime:
-  concurrency: 2
   cpus: 1
   memoryMb: 2048
 ```

@@ -31,15 +31,26 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             for slot in slots:
                 slot.release(True)
 
-    async def test_capacity_cannot_expand_while_another_session_owns_a_slot(self):
+    async def test_a_guest_with_another_capacity_waits_until_the_pool_is_empty(self):
         with tempfile.TemporaryDirectory() as root:
-            first, second = worker.Slot(Path(root), settle=0), worker.Slot(Path(root), settle=0)
-            await first.acquire(1, "crucible-" + "a" * 32)
-            try:
-                with self.assertRaisesRegex(RuntimeError, "cannot change"):
-                    await second.acquire(2, "crucible-" + "b" * 32)
-            finally:
-                first.release(True)
+            first, other, late = (worker.Slot(Path(root), settle=0) for _ in range(3))
+            capacity = lambda: json.loads((Path(root) / "capacity.json").read_text())
+            await first.acquire(2, "crucible-" + "a" * 32)
+            waiting = asyncio.create_task(other.acquire(1, "crucible-" + "b" * 32))
+            await asyncio.sleep(0.05)
+            # It asks for the running capacity and a slot is free, but the other guest was first in line.
+            behind = asyncio.create_task(late.acquire(2, "crucible-" + "c" * 32))
+            await asyncio.sleep(0.3)
+            self.assertFalse(waiting.done() or behind.done())
+            self.assertEqual(capacity(), 2)
+            first.release(True)
+            await asyncio.wait_for(waiting, 3)
+            self.assertEqual(capacity(), 1)
+            self.assertFalse(behind.done())
+            other.release(True)
+            await asyncio.wait_for(behind, 3)
+            self.assertEqual(capacity(), 2)
+            late.release(True)
 
     async def test_stale_owned_vm_removed_before_reusing_its_slot(self):
         with tempfile.TemporaryDirectory() as root:

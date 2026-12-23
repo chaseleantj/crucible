@@ -5,6 +5,7 @@
 The first public release.
 
 - All agent CLIs run in disposable Linux guests through Harbor and Apple Container. A shared concurrency limit queues work before creating guests; native automatic permission review runs inside the guest boundary (Codex approve-for-me, Claude auto, Cursor auto-review). Existing credential broker authentication remains on the host.
+- By default, as many guests run at once as fit in half of the Mac's memory, instead of always 2, and each guest gets 3 GiB instead of 4. `runtime` still sets both per experiment. A run whose concurrency differs from the one at work now waits for it, where it used to fail.
 - Arms can override the task prompt and receive their own frozen input files or directories, including reference pictures. Effective prompts and input names are recorded with revealed results.
 - Output collection no longer fails when an agent leaves a Python virtualenv, an absolute or escaping link, or a pipe in its workspace. The copy leaves those out and the report lists them.
 - The default timeout is 6 hours for producers and the judge alike, up from 120 and 30 minutes. It only catches an agent that has gone wrong. A Codex or Cursor login still needs to last about two hours at the start, not the whole timeout.

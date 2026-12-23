@@ -192,6 +192,14 @@ export class HarborSession {
   }
 }
 
+// All guests launched by this invocation use the same image, including queued arms.
+let imagePromise: Promise<string> | undefined;
+function guestImage(): Promise<string> {
+  return imagePromise ??= promisify(execFile)(PYTHON, [join(RUNTIME, "image.py")], {
+    timeout: 600_000, maxBuffer: 16 * 1024 * 1024,
+  }).then(({ stdout }) => stdout.trim());
+}
+
 export async function harborChecks(): Promise<StartCheck[]> {
   const checks: StartCheck[] = [];
   const check = async (name: string, command: string, args: string[]) => {
@@ -206,13 +214,21 @@ export async function harborChecks(): Promise<StartCheck[]> {
   if (!commit) throw new Error("Harbor dependency pin is missing");
   await check("Harbor Python runtime", PYTHON, ["-c", "import importlib.metadata,json,sys; from harbor.environments.apple_container import AppleContainerEnvironment; assert json.loads(importlib.metadata.distribution('harbor').read_text('direct_url.json'))['vcs_info']['commit_id'] == sys.argv[1]", commit]);
   await check("Apple container service", "container", ["list", "--format", "json"]);
-  const image = JSON.parse(readFileSync(join(RUNTIME, "image.json"), "utf8")) as { name: string };
-  await check("Crucible guest image", "container", ["image", "inspect", image.name]);
+  if (checks.every(check => check.passed)) {
+    const name = "Crucible guest image";
+    try {
+      checks.push({ name, passed: true, detail: await guestImage() });
+    } catch (error) {
+      checks.push({ name, passed: false, detail: String(error).slice(-2000) });
+    }
+  }
   return checks;
 }
 
 export async function openHarbor(options: HarborOptions): Promise<HarborSession> {
   if (!existsSync(PYTHON)) throw new Error("Harbor runtime is not installed. Run bash runtime/setup.sh first.");
+  options.signal?.throwIfAborted();
+  const image = await guestImage();
   options.signal?.throwIfAborted();
   // Provider credentials never enter this host worker's environment or the guest image.
   const environment: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: homedir(), PYTHONUNBUFFERED: "1" };
@@ -224,7 +240,7 @@ export async function openHarbor(options: HarborOptions): Promise<HarborSession>
     await options.onStarted?.({ pid: session.pid });
     options.signal?.throwIfAborted();
     const { signal: _signal, onStarted: _onStarted, ...request } = options;
-    const ready = await session.request<{ workspace: string; hostAddress: string; name: string; metadata?: Record<string, unknown> }>("start", request);
+    const ready = await session.request<{ workspace: string; hostAddress: string; name: string; metadata?: Record<string, unknown> }>("start", { ...request, image });
     session.hostAddress = ready.hostAddress;
     session.name = ready.name;
     session.metadata = ready.metadata ?? {};

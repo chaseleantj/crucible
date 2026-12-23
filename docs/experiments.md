@@ -54,9 +54,9 @@ subagents:
   exclude: []
 
 runtime:
-  concurrency: 2  # active guests across Crucible processes
+  concurrency: 4  # active guests across Crucible processes; default: as many as fit in half of the Mac's memory
   cpus: 2
-  memoryMb: 4096
+  memoryMb: 3072
 
 judge:                         # `judge: none` instead of this block runs the arms without a verdict
   agent: claude
@@ -100,7 +100,7 @@ Names must be simple file or directory names, such as `reference.png` or `exampl
 
 ### Linux runtime
 
-Every producer and judge runs in a fresh Linux guest managed by Harbor's Apple Container backend, with [native automatic permission review](../README.md#isolation-and-credentials) enabled. Permission modes are fixed by the adapter, not an experiment setting. `runtime.concurrency`, `runtime.cpus`, and `runtime.memoryMb` are positive integers, defaulting to 2, 2, and 4096. Concurrency is shared by simultaneous Crucible invocations under the same macOS user. An experiment accepts 1–10 arms, including the reference; this is separate from how many guests run at once. See [runtime defaults and limits](../README.md#runtime-defaults-and-limits) for the full defaults and memory budgeting. Active runs must use the same capacity setting. Additional arms wait without starting a guest; delegated subagents run inside their parent's guest.
+Every producer and judge runs in a fresh Linux guest managed by Harbor's Apple Container backend, with [native automatic permission review](../README.md#isolation-and-credentials) enabled. Permission modes are fixed by the adapter, not an experiment setting. `runtime.concurrency`, `runtime.cpus`, and `runtime.memoryMb` are positive integers. By default each guest gets 2 CPUs and 3072 MiB, and as many run at once as fit in half of the Mac's memory. Concurrency is shared by simultaneous Crucible invocations under the same macOS user. An experiment accepts 1–10 arms, including the reference; this is separate from how many guests run at once. See [runtime defaults and limits](../README.md#runtime-defaults-and-limits) for the full defaults and memory budgeting. Runs with different concurrency settings take turns instead of overlapping. Additional arms wait without starting a guest; delegated subagents run inside their parent's guest.
 
 Install project dependencies inside the guest, for example `producer.setup: npm ci`, and include the project's package manifest and lockfile in `source.include`. Host `nodeModules` links and macOS executables cannot be used in Linux. `sandbox: false` now produces a migration error; `sandbox: true` is accepted for old experiment files, but the guest boundary is always enabled.
 
