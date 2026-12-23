@@ -20,7 +20,7 @@ runtime:
   memoryMb: 3072
 ```
 
-Omitted fields keep their defaults. The default concurrency is worked out from the experiment's own `memoryMb`, so a run with bigger VMs runs fewer of them. These values must be positive integers; concurrency has no fixed software maximum. Simultaneous runs must agree on concurrency, and a conflicting setting is rejected while slots are occupied. Set `concurrency` yourself when overlapping runs use different `memoryMb` values.
+Omitted fields keep their defaults. The default concurrency is worked out from the experiment's own `memoryMb`, so a run with bigger VMs runs fewer of them. These values must be positive integers; concurrency has no fixed software maximum. Runs with the same concurrency share the slots. A run with a different one waits until every running VM is done. It keeps its place in the queue, and once it is next, no other VM starts before it. So set `concurrency` yourself when runs with different `memoryMb` values should overlap.
 
 For small tasks, `cpus: 1` and `memoryMb: 2048` may suffice. If you raise concurrency above the default, allow room for macOS, other apps, and VM overhead, and measure the actual workload first. Crucible does not automatically choose resources based on the task.
 

@@ -144,8 +144,8 @@ class Slot:
                         busy = True
                     else:
                         available.append((index, handle))
-                if previous != capacity and busy:
-                    raise RuntimeError(f"Harbor pool already has capacity {previous}; cannot change to {capacity} while VMs are active")
+                # A different limit takes effect once the pool is empty; until then its guest waits.
+                blocked = busy and previous != capacity
                 if not busy:
                     # Recover every unlocked prior owner, including slots above a reduced limit.
                     for index, _ in available:
@@ -153,8 +153,9 @@ class Slot:
                         if record.exists():
                             await remove_owned(json.loads(record.read_text())["name"])
                             record.unlink()
-                write_json(config, capacity)
-                turn = self.next_in_line() == name
+                if not blocked:
+                    write_json(config, capacity)
+                turn = not blocked and self.next_in_line() == name
                 for index, handle in available:
                     if index >= capacity or not turn:
                         continue
