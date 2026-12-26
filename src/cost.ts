@@ -1,5 +1,10 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { adapterFor, type Usage } from "./adapters.js";
-import type { AgentIdentity, ArmCost, TokenCounts } from "./types.js";
+import type { GuestMemory } from "./harbor.js";
+import { readOptionalJson } from "./json.js";
+import { duration, gigabytes } from "./term.js";
+import type { AgentIdentity, AgentName, ArmCost, TokenCounts } from "./types.js";
 
 export interface CostRecord {
   wallTimeMs: number;
@@ -9,8 +14,8 @@ export interface CostRecord {
 /**
  * What one arm spent: its own usage numbers kept as reported, plus the same
  * counts under one set of names. This is the only place tokens are derived
- * from an agent's usage. The runner reports tokens rather than dollars,
- * because a price table goes stale the moment a provider changes its rates.
+ * from an agent's usage. Dollars are shown only when the agent reported them
+ * itself: a price table here would go stale the moment a provider changed its rates.
  */
 export function armCost(identity: AgentIdentity, record: CostRecord | undefined): ArmCost | null {
   if (!record) return null;
@@ -18,12 +23,25 @@ export function armCost(identity: AgentIdentity, record: CostRecord | undefined)
   return { wallTimeMs: record.wallTimeMs, usage, tokens: adapterFor(identity.agent).normalizeUsage(usage) };
 }
 
-/** One arm's time and tokens in a line, naming whatever is missing. */
+/** What an arm's logs add to its cost record: the dollars its agent reported, and its guest's peak memory. */
+export async function loggedCost(runDir: string, producerId: string, agent: AgentName): Promise<Pick<ArmCost, "costUsd" | "peakMemoryBytes">> {
+  const logs = join(runDir, "producers", producerId);
+  const adapter = adapterFor(agent);
+  const costUsd = adapter.collectCost?.(await readFile(join(logs, "stdout.jsonl"), "utf8").catch(() => ""));
+  const memory = await readOptionalJson<GuestMemory>(join(logs, "memory.json"));
+  return { ...(typeof costUsd === "number" ? { costUsd } : {}), ...(memory ? { peakMemoryBytes: memory.peakBytes } : {}) };
+}
+
+export const dollars = (value: number): string => `$${value.toFixed(2)}`;
+
+/** One arm's time, dollars, tokens and memory in a line, naming a missing count of tokens. */
 export function describeCost(cost: ArmCost | null): string {
   if (!cost) return "unavailable";
   return [
-    `${Math.round(cost.wallTimeMs / 1000)}s`,
+    duration(cost.wallTimeMs),
+    ...(cost.costUsd === undefined ? [] : [dollars(cost.costUsd)]),
     cost.tokens ? describeTokens(cost.tokens) : "tokens unavailable",
+    ...(cost.peakMemoryBytes === undefined ? [] : [`peak memory ${gigabytes(cost.peakMemoryBytes)}`]),
   ].join("; ");
 }
 

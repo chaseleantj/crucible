@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { adapterFor } from "../src/adapters.js";
 import { createRunState, readRunState, resetJudge, resetProducer, setRunState, trackAgent, updateJudge, updateProducer } from "../src/state.js";
-import { statusJson } from "../src/status.js";
+import { snapshotRun } from "../src/status.js";
 import { tempDirectory } from "./support/files.js";
 import { prepareFixture } from "./support/run.js";
 
@@ -43,9 +43,9 @@ test("the judge's progress is tracked in state.json like a producer's, and a rer
   assert.equal(judge.pid, process.pid);
   assert.equal(judge.toolCalls, 1);
   assert.equal(judge.lastActivityAt, "2026-01-01T00:00:02.000Z");
-  const status = JSON.parse(await statusJson(run)) as { judge: { state: string; toolCalls: number; timeoutSeconds: number } };
-  assert.equal(status.judge.toolCalls, 1);
-  assert.equal(status.judge.timeoutSeconds, run.config.judge!.timeoutMs / 1000);
+  const row = (await snapshotRun(run)).agents.find((agent) => agent.arm === "judge")!;
+  assert.equal(row.toolCalls, 1);
+  assert.equal(row.timeoutSeconds, run.config.judge!.timeoutMs / 1000);
 
   // The next `crucible judge` does not inherit this attempt's clock or count.
   await resetJudge(run.runDir);
@@ -79,5 +79,5 @@ test("Codex item lifecycle counts commands and edits once without counting messa
   assert.equal(events.at(-1)?.kind, "agent.completed");
   for (const event of events) await hooks.onEvent(event);
   assert.equal((await readRunState(run.runDir)).judge?.toolCalls, 3);
-  assert.equal(JSON.parse(await statusJson(run)).judge.toolCalls, 3);
+  assert.equal((await snapshotRun(run)).agents.at(-1)?.toolCalls, 3);
 });

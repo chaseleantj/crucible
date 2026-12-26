@@ -6,13 +6,16 @@ export const ARTIFACT_VIEW_FLAG = "crucible-viewer";
 export const isMarkdown = (file: string): boolean => /\.(md|markdown)$/i.test(file);
 export const isViewableArtifact = (file: string): boolean => /\.(html?|svg|md|markdown)$/i.test(file);
 
-/** The page an SVG or Markdown output is shown on, by runner captures and by `crucible show`. */
-export async function artifactPage(file: string): Promise<string | null> {
+/** The flag's value for `crucible compare`, where an SVG fills its frame so that all are judged at one size. */
+export const ARTIFACT_FILL = "fill";
+
+/** The page an SVG or Markdown output is shown on, by runner captures, `crucible show` and `crucible compare`. */
+export async function artifactPage(file: string, view = ""): Promise<string | null> {
   if (/\.svg$/i.test(file)) {
     const name = basename(file);
     const src = encodeURIComponent(name).replace(/'/g, "%27");
     return `<!doctype html><meta charset="utf-8"><title>${name.replace(/[<&]/g, "")}</title>`
-      + `<style>html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#fff}img{max-width:100%;max-height:100%}</style>`
+      + `<style>html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#fff}img{${view === ARTIFACT_FILL ? "width:90vw;height:90vh;object-fit:contain" : "max-width:100%;max-height:100%"}}</style>`
       + `<img src="./${src}" alt="">`;
   }
   if (!isMarkdown(file)) return null;

@@ -64,7 +64,8 @@ export function contentType(file: string): string {
   return CONTENT_TYPES[extname(file).toLowerCase()] ?? "application/octet-stream";
 }
 
-export async function serveOutputs(inputDir: string, names: string[]): Promise<OutputServers> {
+/** `onMissing` hears of each file a page asked for that its folder does not hold, once. */
+export async function serveOutputs(inputDir: string, names: string[], onMissing: (path: string) => void = () => {}): Promise<OutputServers> {
   const servers: Server[] = [];
   const served: ServedOutput[] = [];
   const close = async () => {
@@ -76,7 +77,7 @@ export async function serveOutputs(inputDir: string, names: string[]): Promise<O
   try {
     for (const name of names) {
       const root = join(inputDir, name);
-      const server = await listen(staticServer(root));
+      const server = await listen(staticServer(root, onMissing));
       servers.push(server);
       const url = `http://127.0.0.1:${port(server)}/`;
       await verifyServed(root, url);
@@ -89,8 +90,16 @@ export async function serveOutputs(inputDir: string, names: string[]): Promise<O
   return { served, close };
 }
 
-function staticServer(root: string): Server {
+function staticServer(root: string, onMissing: (path: string) => void): Server {
+  const missing = new Set<string>();
   return createServer((request, response) => {
+    response.once("finish", () => {
+      const path = (request.url ?? "/").split("?")[0]!.slice(1);
+      // Every browser asks for an icon, whether or not the page names one.
+      if (response.statusCode !== 404 || path === "favicon.ico" || missing.has(path)) return;
+      missing.add(path);
+      onMissing(path);
+    });
     handle(root, request, response).catch(() => {
       if (!response.headersSent) response.writeHead(500);
       response.end();
@@ -119,7 +128,8 @@ async function handle(root: string, request: IncomingMessage, response: ServerRe
     response.writeHead(404).end();
     return;
   }
-  const presentation = url.searchParams.has(ARTIFACT_VIEW_FLAG) ? await artifactPage(target) : null;
+  const view = url.searchParams.get(ARTIFACT_VIEW_FLAG);
+  const presentation = view === null ? null : await artifactPage(target, view);
   if (presentation !== null) {
     response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(presentation), "Cache-Control": "no-store" });
     response.end(request.method === "HEAD" ? undefined : presentation);

@@ -8,7 +8,7 @@
 | Memory (`runtime.memoryMb`) | 3072 MiB (3 GiB) | Per active VM |
 | Agent timeout | 6 hours | Per producer and per judge; only catches an agent that has gone wrong |
 
-With these defaults, a Mac with 24 GB of memory runs 4 VMs at once and one with 48 GB runs 8. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. A free slot goes to a waiting judge first, then to the waiting arm with the longest [`estimate`](experiments.md#estimates), across every run on the Mac. Guests are deleted after output collection. While a run is at work, `crucible status` lists the guests holding a slot and those waiting for one, in the order they get it; a producer still waiting reads `waiting for a guest slot`. Queue, boot, and setup time are excluded from reported agent time.
+With these defaults, a Mac with 24 GB of memory runs 4 VMs at once and one with 48 GB runs 8. The remaining arms queue without starting VMs. Each producer gets a fresh VM; subagents share their parent's VM. The judge gets a separate VM and uses the same queue and resource settings. A free slot goes to a waiting judge first, then to the waiting arm with the longest [`estimate`](experiments.md#estimates), across every run on the Mac. Guests are deleted after output collection. While a run is at work, `crucible status` says how many guests are up, how many agents wait, and how much memory the guests may use; a producer still waiting reads `queued`. Queue, boot, and setup time are excluded from reported agent time.
 
 Set resources in the **experiment YAML**, independently of the number of arms:
 

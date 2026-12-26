@@ -31,33 +31,34 @@ If `prepare` stops because a baseline skill or project file names a candidate, a
 
 ## Show the configuration
 
-Nothing starts before the user has seen every setting. Run `crucible prepare <experiment.yaml>`, which freezes the inputs without starting an agent, then read `resolved-config.json` in the run directory, the rubric, and the frozen candidates. Print all of it in a message, since the user may not see tool output:
+Nothing starts before the user has seen every setting. Run `crucible prepare <experiment.yaml>`, which freezes the inputs without starting an agent, then `crucible plan <run-id>`, which prints every setting with the full prompts and rubric and marks the defaults. Put all of it in a message, since the user may not see tool output:
 
 - each arm: its label, its full prompt word for word, agent, model, effort, skill environment, the skills and subagents it gets, estimate, and any settings, variables, setup command, MCP servers, or input files;
 - the judge: agent, model, effort, and the full rubric with its weights;
-- every limit: the producer and judge timeouts, and any time budget, round limit, or stopping rule inside a prompt, skill, or subagent definition. Read those files for them; the config does not show them;
+- every limit: the producer and judge timeouts, and any time budget, round limit, or stopping rule inside a prompt, skill, or subagent definition. Read the frozen candidates for those; `plan` does not show them;
 - the source files, concurrency, CPUs, memory, series, archive, and cleanup.
 
-Mark each value as the user's, a default, or your choice, and list your choices first with a reason each. Point out where one instruction overrides or conflicts with another. Then wait for the user's go-ahead, unless they have already told you to start without it. If a setting changes afterwards, print what changed before starting.
+`plan` marks the defaults. For the rest, say which are the user's and which your choice, and list your choices first with a reason each. Point out where one instruction overrides or conflicts with another. Then wait for the user's go-ahead, unless they have already told you to start without it. If a setting changes afterwards, print what changed before starting.
 
 ## Run and watch
 
 Start `crucible run <run-id> --detach` with the prepared run. It prints a log path and returns; a background process then runs the producers, judges, reports, and archives. Always detach: the agents' credentials go through the runner process, so a runner tied to your session would fail every producer when the session ends. If the run does not start, read the log it printed.
 
-Then run `crucible status <run-id> --wait` in the background. It prints nothing until the run ends or an agent stalls, then prints the status and how long it waited, and exits 1 when the run failed, stopped, died or stalled. Tell the user what it printed, with the times it measured and never an estimate. If it returned for a stall, say which arm and wait again: the second wait sits through that stall to the end. Do not write a polling loop of your own. A run passes through moments with no agent at work that are not its end, such as the gap between the producers and the judge, and `--wait` knows them.
+Then run `crucible status <run-id> --wait` in the background, with every run ID if you started several. It prints nothing until the runs end or an agent stalls, then prints the status and how long it waited, and exits 1 when a run failed, stopped, died or stalled. Tell the user what it printed, with the times it measured and never an estimate. If it returned for a stall, say which arm and wait again: the second wait sits through that stall to the end. Do not write a polling loop of your own. A run passes through moments with no agent at work that are not its end, such as the gap between the producers and the judge, and `--wait` knows them.
 
-If the user asks how it is going, answer from `--json`, not from memory. If a run is active, follow it with `status`. After a failed or stopped producer phase, `crucible run <run-id> --detach` reuses completed arms, relaunches only unfinished ones, audits the results and continues the experiment. Use `start` instead to stop after the audit. Detach `crucible judge <run-id>` the same way. Use `crucible stop <run-id>` rather than killing processes; it stops the judge as well as producers. If the user wants to watch themselves, point them to `crucible status --watch`, and once it finishes to `crucible result <run-id>` and `crucible show <run-id> [arm]`.
+If the user asks how it is going, answer from `crucible status --json`, not from memory: it has each arm's time, memory and last action. `crucible logs <run-id> <arm>` shows what an arm did, step by step; do not parse the transcript files yourself. If a run is active, follow it with `status`. After a failed or stopped producer phase, `crucible run <run-id> --detach` reuses completed arms, relaunches only unfinished ones, audits the results and continues the experiment. Use `start` instead to stop after the audit. Detach `crucible judge <run-id>` the same way. Use `crucible stop <run-id>` rather than killing processes; it stops the judge as well as producers. If the user wants to watch themselves, point them to `crucible status -w`, and once it finishes to `crucible result <run-id>` and `crucible compare <run-id>`. When they want to judge for themselves, give them `crucible compare <run-id> --blind` before you say who won, then `--key`. Do not build a comparison page of your own.
 
 ## Report the result
 
 Read `result.json` for the numbers and `report.md` for the judge's reasoning. Give the user the path to `report.html` and summarize:
 
 - whether the candidate helped, hurt, or made no clear difference, with criterion-level evidence;
-- time and tokens per arm, leaving unavailable values unavailable;
+- time, cost, tokens and peak memory per arm, leaving unavailable values unavailable;
+- whether each arm really used what it was testing, such as opening the skill or its references, from `crucible logs <run-id> <arm>`;
 - every warning the report lists;
 - the judge's guess at which arm was the control, and its confidence;
 - whether the quality change justifies the extra time and tokens.
 
 The judge is blinded by procedure only. Style, structure, and naming can still reveal which output is which. One run is one sample per arm. When the decision matters, repeat the experiment with the same `series` and quote `crucible series <name>`.
 
-For a run with `judge: none`, report what each arm produced, its time and tokens, and its warnings. Do not name a winner.
+For a run with `judge: none`, report what each arm produced, its time, cost and tokens, and its warnings. Do not name a winner.

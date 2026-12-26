@@ -8,22 +8,26 @@ import { archiveRun } from "./archive.js";
 import { captureRun } from "./capture.js";
 import { loadConfig } from "./config.js";
 import { UserError, errorMessage } from "./errors.js";
-import { findRecord, findRun, newestResult, readResult, reportedResults } from "./find.js";
+import { compareRuns, panesOf, renderKey } from "./compare.js";
+import { findRecord, findRun, newestResult, readResult, recordOf, reportedResults, searchRuns, type FoundRun } from "./find.js";
 import { describeOutcome } from "./html.js";
 import { judgeRun } from "./judge.js";
 import { RUNNER_ROOT, pathsConfig } from "./paths.js";
 import { chromiumProblem } from "./playwright.js";
+import { pick } from "./pick.js";
+import { EXPERIMENT_FILE, renderPlan } from "./plan.js";
 import { prepareRun } from "./prepare.js";
 import { AUTO_PRUNE_MIN_AGE_DAYS, formatBytes, pruneCandidates, pruneOldRuns, pruneRun } from "./prune.js";
 import { reportRun, cleanRun } from "./report.js";
 import { listRuns, loadRun, loadRunLocation } from "./run.js";
-import { claimRunner } from "./state.js";
+import { claimRunner, readRunState } from "./state.js";
 import { agentChecks, startRun, stopRun } from "./runner.js";
 import { harborChecks } from "./harbor.js";
 import { renderSeries, renderSeriesIndex } from "./series.js";
-import { boardJson, renderBoard, renderStatus, statusJson, waitStatus, watchBoard, watchStatus } from "./status.js";
+import { renderSnapshot, snapshot, underWay, waitStatus, watchStatus } from "./status.js";
 import { checkArchive, deleteEach, scanExperiments, storeRoots, type LiveRun } from "./store.js";
-import { columns, done, either, fit, paint, printError, rule, short, suggest, table, tty, wrap } from "./term.js";
+import { canAsk, columns, done, either, fit, paint, printError, rule, short, suggest, table, tty, wrap } from "./term.js";
+import { printTranscript } from "./transcript.js";
 import { AGENTS, type AgentName, type ResolvedRun, type ShotIndex } from "./types.js";
 import { SETTINGS, loadUserConfig } from "./user-config.js";
 import { openReport, renderResult, serveArm } from "./view.js";
@@ -49,6 +53,9 @@ const GROUPS = ["Run an experiment", "Watch and read results", "Look after the s
 type Group = (typeof GROUPS)[number];
 
 const RUN_REF = "A run is named by its ID, such as ab-1c627201, or any unique start of it, such as 1c62.";
+/** For the commands that only read. */
+const NAMED_REF = "Name a run by any start of its ID, such as 1c62, or by words in its name, such as voyage. When several match, a terminal lets you pick and a pipe lists them.";
+const ARM_REF = "An arm goes by its label, which can be cut short.";
 const DETACH = {
   about: "keep going in the background after this terminal or agent session ends",
 };
@@ -73,9 +80,22 @@ const COMMANDS: Record<string, Command> = {
     max: 1,
     summary: "Freeze the inputs and print the run ID",
     action: async ([file]) => {
-      const run = await prepareRun(await loadConfig(file!));
+      const run = await prepareFile(file!);
       // The ID alone in a pipe, so a script can capture it.
-      stdout.write(tty() ? `${done(`Prepared ${paint(["bold", "cyan"], run.runId)}`)}\n${paint("dim", `  Next: crucible start ${run.runId} --detach`)}\n` : `${run.runId}\n`);
+      stdout.write(tty() ? `${done(`Prepared ${paint(["bold", "cyan"], run.runId)}`)}\n${paint("dim", `  Check it with crucible plan ${run.runId}, then start it with crucible run ${run.runId} --detach`)}\n` : `${run.runId}\n`);
+    },
+  },
+  plan: {
+    group: "Run an experiment",
+    args: "<run>",
+    min: 1,
+    max: 1,
+    summary: "Show every setting a prepared run will use, marking the defaults",
+    about: `Each arm's full prompt, agent, model, effort, skills, estimate and setup; the judge and its whole rubric; and the memory, concurrency and limits. Read it before starting: whatever the experiment file did not set is marked (default). ${NAMED_REF}`,
+    examples: [["crucible plan $(crucible prepare experiment.yaml)", "freeze a run and read it, starting nothing"]],
+    action: async ([ref]) => {
+      const found = await chooseRun(ref!);
+      if (found) stdout.write(`${await renderPlan(await loadRun(recordOf(found)))}\n`);
     },
   },
   start: {
@@ -169,50 +189,35 @@ const COMMANDS: Record<string, Command> = {
   },
   status: {
     group: "Watch and read results",
-    args: "[run]",
-    max: 1,
+    args: "[run...]",
+    max: Infinity,
     flags: {
-      "--watch": { about: "redraw as it changes, until no agent is at work" },
-      "--wait": { about: "print nothing until the run ends or an agent stalls, then where it stands; for an agent" },
-      "--json": { about: "the same view as JSON, for an agent" },
+      "--watch": { about: "redraw as it changes, until nothing is at work" },
+      "-w": { about: "the same as --watch" },
+      "--wait": { about: "print nothing until the runs end or an agent stalls, then where they stand; for an agent" },
+      "--json": { about: "the same facts as JSON, for an agent" },
     },
-    summary: "Show how a run's agents are doing, or every run at work",
-    about: `Each agent's state, time against its budget, last activity, tool calls and changed files, with the guest slots this Mac is using. Without a run it shows every run with an agent at work. ${RUN_REF}\n\nStates: running is fine; quiet means five minutes without output and stalled fifteen; near timeout means past 80% of the budget.`,
-    examples: [["crucible status --watch", "follow everything that is running"], ["crucible status 1c62 --wait", "block until the run ends, for an agent"], ["crucible status 1c62 --json", "one run, for an agent"]],
-    action: async ([ref], flags) => {
-      if (!ref) {
-        if (flags.has("--wait")) throw new UserError("crucible status --wait needs a run.", { hint: "crucible status <run> --wait" });
-        if (flags.has("--json")) stdout.write(`${await boardJson()}\n`);
-        else if (flags.has("--watch")) await watchBoard();
-        else stdout.write(`${await renderBoard()}\n`);
-        return;
-      }
-      const run = await loadRun(findRecord(ref));
-      if (flags.has("--json")) stdout.write(`${await statusJson(run)}\n`);
-      else if (flags.has("--wait")) {
-        const { report, ok } = await waitStatus(run);
-        stdout.write(`${report}\n`);
-        if (!ok) process.exitCode = 1;
-      }
-      else if (flags.has("--watch")) await watchStatus(run);
-      else stdout.write(`${await renderStatus(run)}\n`);
-    },
+    summary: "Show how each arm is doing: time, memory, and what it is up to",
+    about: `Without a run it shows every run at work, and any that broke off in the last day, with the command that carries it on.\n\nMemory is what the arm's VM holds now against its limit; past the limit the arm is killed. Expected is the experiment's estimate.\n\nStates: queued waits for a free VM; booting prepares it; quiet means five minutes without output and stalled fifteen; dead means the process running it is gone.\n\n${NAMED_REF}`,
+    examples: [["crucible status", "everything at work, once"], ["crucible status -w", "keep following it"], ["crucible status 1c62 8b71 --wait", "block until both end, for an agent"], ["crucible status --json", "for an agent"]],
+    action: statusCommand,
   },
   result: {
     group: "Watch and read results",
     args: "[run]",
     max: 1,
     flags: { "--json": { about: "print result.json" } },
-    summary: "Print a run's outcome, scores, time and tokens, and warnings",
-    about: `Without a run, the newest result. Reads the archived copy when there is one, so it works after the run record is pruned. ${RUN_REF}`,
-    examples: [["crucible result", "the newest result"], ["crucible result 1c62", "one run"]],
+    summary: "Print a run's outcome, scores, time, cost and memory, and warnings",
+    about: `Without a run, the newest result. Cost is what the agent itself reported at API prices; an agent that reports none shows a dash. Reads the archived copy when there is one, so it works after the run record is pruned. ${NAMED_REF}`,
+    examples: [["crucible result", "the newest result"], ["crucible result voyage", "a run by its name"]],
     action: async ([ref], flags) => {
-      const found = ref ? findRun(ref) : newestResult();
+      const found = ref ? await chooseRun(ref) : newestResult();
+      if (!found) return;
       if (flags.has("--json")) {
         const result = readResult(found);
         if (!result) throw new UserError(`${found.runId} has no result yet.`);
         stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-      } else stdout.write(`${renderResult(found)}\n`);
+      } else stdout.write(`${await renderResult(found)}\n`);
     },
   },
   show: {
@@ -220,28 +225,52 @@ const COMMANDS: Record<string, Command> = {
     args: "[run] [arm] [page]",
     max: 3,
     summary: "Open a run's report in the browser, or serve one arm's output live",
-    about: `Without a run, the newest result's report. With an arm, it serves that arm's output on a local port and opens the page that stands for it, or the page you name, until Ctrl-C; served, so scripts, decks and 3D scenes run as they did for the judge. ${RUN_REF}`,
+    about: `Without a run, the newest result's report. With an arm, it serves that arm's output on a local port and opens the page that stands for it, or the page you name, until Ctrl-C; served, so scripts, decks and 3D scenes run as they did for the judge. An arm can be opened as soon as it finishes, while others still work.\n\n${NAMED_REF} ${ARM_REF}`,
     examples: [["crucible show", "the newest report"], ["crucible show 1c62 beyond-correct", "one arm, live"], ["crucible show 1c62 x2 slides/index.html", "a page of it"]],
     action: async ([ref, arm, page]) => {
-      const found = ref ? findRun(ref) : newestResult();
+      const found = ref ? await chooseRun(ref) : newestResult();
+      if (!found) return;
       if (arm) await serveArm(found, arm, page);
       else openReport(found);
     },
   },
+  compare: {
+    group: "Watch and read results",
+    args: "[run...]",
+    max: Infinity,
+    flags: {
+      "--blind": { about: "call the arms A, B, C in a shuffled order, to judge them before knowing which is which" },
+      "--key": { about: "print which arm each blind letter stands for, and open nothing" },
+    },
+    summary: "Open every arm's output side by side in one browser tab",
+    about: `Without a run, the newest result. Each output runs live at a desktop's width. Click a name, or press its number, to see it alone; the arrow keys step through them. Several runs share the page, so a new version can sit beside an old one. It serves until Ctrl-C.\n\nBlind letters depend only on which runs are named, so the same runs always get the same letters.\n\n${NAMED_REF}`,
+    examples: [["crucible compare", "the newest run"], ["crucible compare 1c62 --blind", "judge it yourself first"], ["crucible compare 1c62 --key", "then see which was which"], ["crucible compare 1c62 8b71", "two runs on one page"]],
+    action: async (refs, flags) => {
+      const found = refs.length > 0 ? await chooseRuns(refs) : [newestResult()];
+      if (!found) return;
+      if (flags.has("--key")) stdout.write(`${renderKey(await panesOf(found, true))}\n`);
+      else await compareRuns(found, flags.has("--blind"));
+    },
+  },
   logs: {
     group: "Watch and read results",
-    args: "[run]",
-    max: 1,
-    flags: { "--follow": { about: "keep printing as the log grows" }, "-f": { about: "the same as --follow" } },
-    summary: "Print the end of a run's runner.log, where a detached run writes",
-    about: `Without a run, the newest one. Read it when a detached run does not start or reads dead. ${RUN_REF}`,
-    examples: [["crucible logs", "the newest run"], ["crucible logs 1c62 -f", "follow one"]],
-    action: async ([ref], flags) => {
-      const runId = ref ? findRecord(ref) : await newestRecord();
+    args: "[run] [arm]",
+    max: 2,
+    flags: { "--follow": { about: "keep printing as it grows" }, "-f": { about: "the same as --follow" }, "--full": { about: "with an arm: every tool's whole input and output" } },
+    summary: "Print what an arm's agent did, step by step, or the runner's own log",
+    about: `With an arm, or judge: what its agent said and each tool it called, with the minutes since it started and a bar beside its subagents' work. It shows whether the arm really did what the test is about, such as open its references. Transcripts go when the run record is pruned.\n\nWithout an arm, the end of runner.log, where a detached run writes. Read it when a run does not start or reads dead.\n\n${NAMED_REF} ${ARM_REF}`,
+    examples: [["crucible logs 1c62 no-skill", "what that arm did"], ["crucible logs 1c62 judge -f", "follow the judge"], ["crucible logs 1c62", "the runner's own log"]],
+    action: async ([ref, arm], flags) => {
+      const found = ref ? await chooseRun(ref) : findRun(await newestRecord());
+      if (!found) return;
+      const runId = recordOf(found);
+      const follow = flags.has("--follow") || flags.has("-f");
+      if (arm) return printTranscript(await loadRun(runId), arm, { follow, full: flags.has("--full") });
+      if (flags.has("--full")) throw new UserError("--full needs an arm.", { hint: `crucible logs ${runId} <arm> --full` });
       const log = join(pathsConfig().runRoot, runId, "runner.log");
       if (!existsSync(log)) throw new UserError(`${runId} has no runner.log.`, { hint: "Only a run started with --detach writes one." });
       if (tty()) stdout.write(`${rule(`${runId} runner.log`)}\n`);
-      spawnSync("tail", ["-n", "40", ...(flags.has("--follow") || flags.has("-f") ? ["-f"] : []), log], { stdio: "inherit" });
+      spawnSync("tail", ["-n", "40", ...(follow ? ["-f"] : []), log], { stdio: "inherit" });
     },
   },
   series: {
@@ -350,6 +379,13 @@ async function main(argv: string[]): Promise<void> {
   if (name.startsWith("-")) throw new UserError(`Unknown option ${name}.`, { hint: "Run crucible help to see the commands." });
   const command = COMMANDS[name];
   if (!command) {
+    // A word that isn't a command may name a run: where it stands, or its result once it has one.
+    const words = argv.join(" ");
+    if (searchRuns(words).length > 0) {
+      const found = await chooseRun(words);
+      if (found) await COMMANDS[readResult(found) ? "result" : "status"]!.action([found.runId], new Map());
+      return;
+    }
     const near = suggest(name, Object.keys(COMMANDS));
     throw new UserError(`Unknown command ${name}.`, { hint: near.length ? `Did you mean crucible ${either(near)}?` : "Run crucible help to see the commands." });
   }
@@ -417,7 +453,7 @@ function help(name?: string): string {
   const lines: string[] = [];
   if (!name) {
     lines.push(`${paint(["bold", "magenta"], "crucible")} ${dim("— blinded A/B tests of coding agents, their skills, models and tools")}`, "");
-    lines.push(heading("Usage"), `  crucible ${dim("<command> [arguments] [options]")}`, `  crucible ${dim("            the same as crucible list")}`, "");
+    lines.push(heading("Usage"), `  crucible ${dim("<command> [arguments] [options]")}`, `  crucible ${dim("<run>       where it stands, or its result")}`, `  crucible ${dim("            the same as crucible list")}`, "");
     const width = Math.max(...Object.entries(COMMANDS).map(([key, { args }]) => `${key} ${args}`.trimEnd().length));
     for (const group of GROUPS) {
       lines.push(heading(group));
@@ -431,9 +467,10 @@ function help(name?: string): string {
     }
     lines.push(heading("Examples"), ...rows([
       ["crucible run experiment.yaml --detach", "start a test in the background"],
-      ["crucible status --watch", "follow everything that is running"],
-      ["crucible result", "the newest result, in the terminal"],
-      ["crucible show 1c62 x2", "open one arm's output live"],
+      ["crucible status -w", "follow everything that is running"],
+      ["crucible result voyage", "a run's result, found by its name"],
+      ["crucible compare 1c62 --blind", "judge the outputs side by side yourself"],
+      ["crucible logs 1c62 no-skill", "what one arm's agent did"],
     ]), "");
     lines.push(dim(wrap(`${RUN_REF} Run crucible help <command> for a command's details, or add -h to any command. Docs: docs/commands.md.`, Math.min(columns(), 88))));
   } else {
@@ -455,12 +492,60 @@ function help(name?: string): string {
   }
 }
 
+/**
+ * The run `ref` means, for a command that only reads. When it fits several, a
+ * person picks one and an agent gets the list. Null when they cancel.
+ */
+async function chooseRun(ref: string): Promise<FoundRun | null> {
+  const matches = searchRuns(ref);
+  if (matches.length === 0) return findRun(ref);
+  if (matches.length === 1) return matches[0]!;
+  const entries = matches.map((run) => ({ name: run.runId, note: `${run.at.slice(0, 10)}  ${run.name}`, value: run }));
+  if (canAsk()) return pick("crucible", entries);
+  const listed = entries.slice(0, 10).map(({ name, note }) => `${name}  ${note}`);
+  throw new UserError(`${ref} matches ${matches.length} runs.`, { hint: ["Name one by its ID:", ...listed, ...(matches.length > 10 ? [`and ${matches.length - 10} more: crucible list "${ref}"`] : [])].join("\n  ") });
+}
+
+async function chooseRuns(refs: string[]): Promise<FoundRun[] | null> {
+  const runs = new Map<string, FoundRun>();
+  for (const ref of refs) {
+    const found = await chooseRun(ref);
+    if (!found) return null;
+    runs.set(found.runId, found);
+  }
+  return [...runs.values()];
+}
+
+async function statusCommand(refs: string[], flags: Flags): Promise<void> {
+  const watching = flags.has("--watch") || flags.has("-w");
+  if (watching && (flags.has("--wait") || flags.has("--json"))) throw new UserError("--watch draws for a person, so it takes neither --wait nor --json.");
+  const chosen = await chooseRuns(refs);
+  if (!chosen) return;
+  const named = refs.length > 0 ? await Promise.all(chosen.map((found) => loadRun(recordOf(found)))) : undefined;
+  if (watching) return watchStatus(named);
+  if (flags.has("--wait")) {
+    const { result, ending, ok } = await waitStatus(named);
+    stdout.write(flags.has("--json") ? `${JSON.stringify({ ok, ending, ...result }, null, 2)}\n` : `${renderSnapshot(result)}\n\n${ending}\n`);
+    if (!ok) process.exitCode = 1;
+    return;
+  }
+  const now = await snapshot(named);
+  stdout.write(flags.has("--json") ? `${JSON.stringify(now, null, 2)}\n` : `${renderSnapshot(now)}\n`);
+}
+
+/** Freezes an experiment file into a run, keeping the file as written so `crucible plan` can tell a choice from a default. */
+async function prepareFile(file: string): Promise<ResolvedRun> {
+  const run = await prepareRun(await loadConfig(file));
+  await copyFile(file, join(run.runDir, EXPERIMENT_FILE));
+  return run;
+}
+
 async function runCommand([target]: string[], flags: Flags): Promise<void> {
   const archive = !flags.has("--no-archive");
   // A run instead of a file continues that prepared run; this is also how
   // --detach hands the run it prepared to the background process.
   const isFile = existsSync(target!) || /\.ya?ml$/i.test(target!);
-  const run = isFile ? await prepareRun(await loadConfig(target!)) : await loadRun(findRecord(target!));
+  const run = isFile ? await prepareFile(target!) : await loadRun(findRecord(target!));
   if (isFile) stdout.write(`${done(`Prepared ${run.runId}`)}\n`);
   if (flags.has("--detach")) return launchDetached(run, ["run", run.runId, ...(archive ? [] : ["--no-archive"])]);
   if (await startRun(run) === "stopped") {
@@ -546,8 +631,11 @@ async function listCommand([filter]: string[], flags: Flags): Promise<void> {
   const needle = filter?.toLowerCase() ?? "";
   const matches = (...fields: Array<string | null | undefined>) => !needle || fields.some((field) => field?.toLowerCase().includes(needle));
   const keep = (run: LiveRun) => matches(run.runId, run.name, ...run.labels);
-  const inFlight = scan.live.inFlight.filter(keep);
-  const unfinished = scan.live.unfinished.filter(keep);
+  // A run whose runner died can still look at work in its record; it belongs with the unfinished ones.
+  const candidates = scan.live.inFlight.filter(keep);
+  const alive = await Promise.all(candidates.map(async (run) => underWay(await readRunState(run.path))));
+  const inFlight = candidates.filter((_run, index) => alive[index]);
+  const unfinished = [...candidates.filter((_run, index) => !alive[index]).map((run) => ({ ...run, phase: "dead" })), ...scan.live.unfinished.filter(keep)];
   const results = scan.results
     .filter(({ name, result }) => matches(result.runId, result.name, result.series, name, ...result.arms.map((arm) => arm.label)));
   // A pipe gets every result: an agent reading it must not miss a run.
@@ -559,10 +647,10 @@ async function listCommand([filter]: string[], flags: Flags): Promise<void> {
   const blocks: string[] = [];
   const section = (title: string, count: string) => `${paint("bold", title)}${tty() ? `  ${paint("dim", count)}` : ""}`;
   const live = (run: LiveRun) => [run.runId, run.phase, run.startedAt.slice(0, 10), run.name];
-  const phaseColour = (phase: string) => phase === "producing" || phase === "judging" ? "green" : /failed|stopped|interrupted/.test(phase) ? "red" : "yellow";
+  const phaseColour = (phase: string) => phase === "producing" || phase === "judging" ? "green" : /failed|stopped|interrupted|dead/.test(phase) ? "red" : "yellow";
   const liveStyle = (cell: string, _row: number, column: number) => column === 0 ? paint("cyan", cell) : column === 1 ? paint(phaseColour(cell), cell) : column === 2 ? paint("dim", cell) : cell;
   if (inFlight.length > 0) {
-    blocks.push(`${section("Running", `${inFlight.length} · crucible status --watch to follow`)}\n${table(["run", "phase", "started", "name"], inFlight.map(live), { flex: 3, style: liveStyle })}`);
+    blocks.push(`${section("Running", `${inFlight.length} · crucible status -w to follow`)}\n${table(["run", "phase", "started", "name"], inFlight.map(live), { flex: 3, style: liveStyle })}`);
   }
   if (unfinished.length > 0) {
     blocks.push(`${section("Not archived", `${unfinished.length} · in ${short(runRoot)}`)}\n${table(["run", "phase", "started", "name"], unfinished.map(live), { flex: 3, style: liveStyle })}`);

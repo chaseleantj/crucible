@@ -6,7 +6,8 @@ import test from "node:test";
 import { runSetup, type SetupOptions } from "../src/agent.js";
 import { recordBaseline, withholdNonArmFiles } from "../src/baseline.js";
 import { copyTree } from "../src/files.js";
-import { statusJson } from "../src/status.js";
+import { updateProducer } from "../src/state.js";
+import { snapshotRun } from "../src/status.js";
 import { prepareFixture } from "./support/run.js";
 
 /** Execute setup locally only in this test double; production always delegates to Harbor. */
@@ -106,8 +107,8 @@ test("an arm's changes are measured from after its setup, and the judge sees the
   }
 
   // Only the arm's own file counts as its work.
-  const status = JSON.parse(await statusJson(run)) as { producers: Record<string, { changedFiles: number }> };
-  for (const producerId of [first, second]) assert.equal(status.producers[producerId]!.changedFiles, 1);
+  for (const producerId of [first, second]) await updateProducer(run.runDir, producerId, { state: "complete" });
+  assert.deepEqual((await snapshotRun(run)).agents.map((agent) => agent.changedFiles), [1, 1]);
 
   // The judge's copy keeps the arm's work and loses the tool's installation.
   const copy = join(root, "judge-input", "A");

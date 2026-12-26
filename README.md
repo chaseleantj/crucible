@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-Crucible lets your coding agent run blinded A/B tests on your own tasks. Ask it to compare skills, models, prompts, or reference inputs across Claude Code, Codex, and Cursor Agent. It sets up the experiment, monitors the runs, and reports the results; you read the verdict in the terminal and open each output yourself, with scores, time, and token usage.
+Crucible lets your coding agent run blinded A/B tests on your own tasks. Ask it to compare skills, models, prompts, or reference inputs across Claude Code, Codex, and Cursor Agent. It sets up the experiment, monitors the runs, and reports the results; you read the verdict in the terminal and open each output yourself, with scores, time, cost, and memory.
 
 Each variation, called an **arm**, works on a separate copy of your project. An independent judge scores anonymous outputs against your rubric before Crucible reveals which arm made each one. You can also skip the judge and inspect the results yourself.
 
@@ -19,7 +19,7 @@ Give your agent the [Crucible skill](skills/crucible/SKILL.md), then describe wh
 
 > Test this task with and without the reference picture. Repeat each condition three times.
 
-Your agent writes the experiment and scoring rubric, runs Crucible, checks progress and failures, and brings back the report. The agents being tested receive separate copies of the project and assigned context. A separate judge scores the outputs without seeing their arm labels. You can follow the runs yourself at any point with `crucible status --watch`.
+Your agent writes the experiment and scoring rubric, runs Crucible, checks progress and failures, and brings back the report. The agents being tested receive separate copies of the project and assigned context. A separate judge scores the outputs without seeing their arm labels. You can follow the runs yourself at any point with `crucible status -w`.
 
 For a first run, ask it to use `examples/first-test/experiment.yaml`. It compares a pelican-on-a-bicycle SVG from Sonnet at low and high effort and Opus at low effort. One run is only one sample; ask for repeated runs when the decision matters.
 
@@ -31,7 +31,7 @@ For a first run, ask it to use `examples/first-test/experiment.yaml`. It compare
 - Clean environments against your usual skills and subagents.
 - Tool setups, including hooks, MCP servers, and setup commands.
 
-Tests can produce Markdown, SVGs, web pages, slide decks, or interactive 3D scenes. Each report shows the captures side by side, and `crucible show` opens any arm's output live. Every run saves a report and per-arm time and native token counts; these are not normalized billing estimates.
+Tests can produce Markdown, SVGs, web pages, slide decks, or interactive 3D scenes. Each report shows the captures side by side, and `crucible compare` opens the outputs themselves side by side, running live, under letters if you want to judge them blind. Every run saves a report with each arm's time, tokens and peak memory, and its cost when the agent reports one.
 
 ## Requirements
 
@@ -101,14 +101,17 @@ The same workflow is available manually:
 
 ```sh
 crucible run examples/first-test/experiment.yaml --detach
-crucible status --watch      # follow every run at work
-crucible status 1c62 --wait  # for an agent: block until the run ends, then print where it stands
-crucible result              # the newest result: outcome, scores, time and tokens
-crucible show 1c62 <arm>     # serve one arm's output live; without an arm, open the report
-crucible                     # runs at work, runs not archived, and the newest results
+crucible status -w              # follow every run at work: time, memory, what each arm is doing
+crucible status 1c62 --wait     # for an agent: block until the run ends, then print where it stands
+crucible result                 # the newest result: outcome, scores, time, cost and memory
+crucible compare 1c62 --blind   # judge the outputs side by side yourself
+crucible logs 1c62 <arm>        # what one arm's agent did, step by step
+crucible                        # runs at work, runs not archived, and the newest results
 ```
 
-A run is named by its ID, or any unique start of it, such as `1c62`. `crucible help` lists every command and `crucible help <command>` explains one.
+To see every setting before anything starts, run `crucible prepare` and then `crucible plan <run>`, which marks each value you did not set.
+
+A run is named by its ID, any unique start of it, such as `1c62`, or words from its name. `crucible help` lists every command and `crucible help <command>` explains one.
 
 The example compares Claude Code at low and high effort. Change `producer.agent` or `judge.agent` to use Codex or Cursor; each selected provider needs a login. `run` prints the run ID early, then saves the report and archives the outputs when it finishes. It then removes the run records of runs more than 7 days old that are archived or never finished.
 

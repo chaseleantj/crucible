@@ -41,3 +41,30 @@ test("requests stay inside the output folder", () => {
   assert.equal(resolveInside("/out/A", "/../B/index.html"), "/out/A/B/index.html");
   assert.equal(resolveInside("/out/A", "/%00"), null);
 });
+
+test("a file a page asked for and did not get is reported once, a browser's own icon request never", async (t) => {
+  const inputDir = await outputs(t);
+  const missing: string[] = [];
+  const servers = await serveOutputs(inputDir, ["A"], (path) => missing.push(path));
+  try {
+    for (const path of ["assets/sea.webp", "assets/sea.webp?v=2", "favicon.ico", "assets/app.js"]) {
+      await (await fetch(new URL(path, servers.served[0]!.url))).arrayBuffer();
+    }
+  } finally {
+    await servers.close();
+  }
+  assert.deepEqual(missing, ["assets/sea.webp"]);
+});
+
+test("an SVG keeps its own size for captures and fills the frame when compared", async (t) => {
+  const inputDir = await outputs(t);
+  await writeFile(join(inputDir, "A", "logo.svg"), "<svg/>");
+  const servers = await serveOutputs(inputDir, ["A"]);
+  try {
+    const page = async (query: string) => (await fetch(new URL(`logo.svg?${query}`, servers.served[0]!.url))).text();
+    assert.match(await page("crucible-viewer="), /max-width:100%/);
+    assert.match(await page("crucible-viewer=fill"), /width:90vw/);
+  } finally {
+    await servers.close();
+  }
+});

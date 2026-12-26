@@ -8,7 +8,7 @@ import test from "node:test";
 import { copyTree } from "../src/files.js";
 import { copiedRunIssues, entryIssues, resultIssues } from "../src/check.js";
 import { DeleteError, checkArchive, deleteEach, deleteEntries, readArchive, scanExperiments, storeRoots } from "../src/store.js";
-import { renderStatus, statusJson } from "../src/status.js";
+import { snapshotRun } from "../src/status.js";
 import type { ResolvedRun } from "../src/types.js";
 
 import { tempDirectory } from "./support/files.js";
@@ -298,22 +298,21 @@ test("queued workers stay protected while status shows the agent has not started
   assert.equal(run.deletable, false);
   assert.throws(() => deleteEntries(roots, [dir]), (error: unknown) => error instanceof DeleteError && error.reason === "active");
 
-  const resolved = { runDir: dir, runId: "ab-queued", config: { producer: { timeoutMs: 60_000 }, judge: null } } as ResolvedRun;
-  const progress = JSON.parse(await statusJson(resolved)).producers.p1;
-  assert.equal(progress.state, "waiting / preparing");
-  assert.equal(progress.elapsedSeconds, null);
-  assert.match(await renderStatus(resolved), /waiting \/ preparing/);
+  const resolved = { runDir: dir, runId: "ab-queued", assignment: { seed: "", arms: { p1: "a" } }, config: { arms: [{ label: "a" }], producer: { timeoutMs: 60_000 }, judge: null } } as unknown as ResolvedRun;
+  const agent = async () => (await snapshotRun(resolved)).agents[0]!;
+  assert.equal((await agent()).state, "booting");
+  assert.equal((await agent()).elapsedSeconds, null);
 
   const now = new Date().toISOString();
   await runRecord(roots.runsRoot, "ab-queued", "running", {
     state: "running", pid: process.pid, toolCalls: 0, startedAt: now, lastActivityAt: now,
   });
-  assert.equal(JSON.parse(await statusJson(resolved)).producers.p1.state, "running");
+  assert.equal((await agent()).state, "running");
 
   const dead = spawnSync("/usr/bin/true").pid;
   await runRecord(roots.runsRoot, "ab-queued", "running", { state: "running", pid: dead, toolCalls: 0 });
   assert.equal(scanExperiments(roots).live.unfinished[0]!.phase, "interrupted");
-  assert.equal(JSON.parse(await statusJson(resolved)).producers.p1.state, "stalled (process missing)");
+  assert.equal((await agent()).state, "stalled (process missing)");
 });
 
 test("a run whose experiment set judge: none is listed and can be deleted", async (t) => {

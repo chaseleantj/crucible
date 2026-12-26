@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { frame, matching } from "../src/pick.js";
 import { duration, either, fit, suggest, table, wrap } from "../src/term.js";
 
 test("durations keep their two largest units and drop a zero second one", () => {
@@ -23,4 +24,15 @@ test("in a pipe a table prints every cell whole, and text cuts end in an ellipsi
   assert.equal(table(["run", "name"], [["ab-1", long]]), `run   name\nab-1  ${long}`);
   assert.equal(fit("abcdef", 4), "abc…");
   assert.equal(wrap("one two three four", 26, "  "), "  one two three four");
+});
+
+test("the picker keeps the selected line in view and says when more is hidden", () => {
+  const shown = Array.from({ length: 10 }, (_, index) => ({ name: `ab-${index}`, note: "a run" }));
+  const { lines, top } = frame({ title: "crucible", total: 10, shown, query: "", selected: 7, width: 60, height: 9 });
+  assert.equal(top, 3);
+  assert.equal(lines.length, 9);
+  assert.match(lines[1]!, /more/);
+  assert.match(lines[6]!, /❯ ab-7/);
+  assert.match(lines[7]!, /more/);
+  assert.deepEqual(matching([{ name: "ab-1", note: "Voyage page" }, { name: "ab-2", note: "logo" }], "page voy").map(({ name }) => name), ["ab-1"]);
 });

@@ -5,7 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { claimRunner, readRunState, setRunState, updateProducer } from "../src/state.js";
+import { producerOf } from "../src/run.js";
+import { appendRunEvent, claimRunner, readRunState, setRunState, updateProducer } from "../src/state.js";
 import { waitStatus } from "../src/status.js";
 import type { PathsConfig } from "../src/types.js";
 import { tempDirectory } from "./support/files.js";
@@ -87,10 +88,10 @@ test("two simultaneous detached restarts of finished producers leave one runner 
   await setRunState(run.runDir, "stopped");
   const launch = () => crucible(["run", run.runId, "--detach"], runEnvironment(paths), root);
   const attempts = await Promise.all([launch(), launch()]);
-  const { report, ok } = await waitStatus(run, 25);
+  const { ending, ok } = await waitStatus([run], 25);
   const log = await readFile(join(run.runDir, "runner.log"), "utf8");
   assert.deepEqual(attempts.map(({ code }) => code).sort(), [0, 2], log);
-  assert.equal(ok, true, report);
+  assert.equal(ok, true, ending);
   assert.equal((await readRunState(run.runDir)).state, "reported", log);
   assert.match(log, /Archive:/);
 });
@@ -122,7 +123,7 @@ test("--detach hands the command to a background process that writes to the run'
 
   const status = await crucible(["status", run.runId, "--detach"], env, root);
   assert.equal(status.code, 2);
-  assert.match(status.stderr, /crucible status has no option --detach\.\n  It takes --watch, --wait or --json\./);
+  assert.match(status.stderr, /crucible status has no option --detach\.\n  It takes --watch, -w, --wait or --json\./);
 });
 
 test("a mistyped command, option or argument count exits 2 with a suggestion, and -h works anywhere", async (t) => {
@@ -162,7 +163,8 @@ test("runs are found by any unique start of their ID, in the run records and the
 
   const ambiguous = await crucible(["result", "1c6"], env, root);
   assert.equal(ambiguous.code, 2);
-  assert.match(ambiguous.stderr, /1c6 matches 2 runs\.\n  Give more of the ID: ab-1c627201 or ab-1c6299aa\./);
+  assert.match(ambiguous.stderr, /1c6 matches 2 runs\.\n  Name one by its ID:\n  ab-1c627201  2026-01-01  Older question\n  ab-1c6299aa/);
+  assert.match((await crucible(["delete", "1c6"], env, root)).stderr, /1c6 matches 2 runs\.\n  Give more of the ID: ab-1c627201 or ab-1c6299aa\./);
 
   const one = await crucible(["result", "AB-1C627"], env, root);
   assert.equal(one.code, 0, one.stderr);
@@ -189,7 +191,17 @@ test("runs are found by any unique start of their ID, in the run records and the
 
   const board = await crucible(["status"], env, root);
   assert.match(board.stdout, /^Nothing is running\./);
-  assert.deepEqual(JSON.parse((await crucible(["status", "--json"], env, root)).stdout), []);
+  assert.deepEqual(JSON.parse((await crucible(["status", "--json"], env, root)).stdout).runs, []);
+  assert.match(board.stdout, /Last finished: Newer question, .* ago \(crucible result 1c62\)/);
+
+  // Words in the name work for reading. Several matches are listed for an agent to choose from.
+  assert.match((await crucible(["result", "older"], env, root)).stdout, /^Older question/);
+  assert.match((await crucible(["older", "question"], env, root)).stdout, /^Older question/, "without a command, a finished run prints its result");
+  const several = await crucible(["show", "question"], env, root);
+  assert.equal(several.code, 2);
+  assert.match(several.stderr, /question matches 2 runs\.\n  Name one by its ID:\n  ab-1c6299aa  2026-02-01  Newer question\n  ab-1c627201/);
+  // A command that changes a run takes its ID alone.
+  assert.match((await crucible(["delete", "older", "--yes"], env, root)).stderr, /No run older\./);
 
   // Without a terminal to ask in, delete needs --yes, and then removes the entry.
   const unasked = await crucible(["delete", "1c627"], env, root);
@@ -268,4 +280,77 @@ test("logs prints the end of a detached run's log", async (t) => {
   const logs = await crucible(["logs", run.runId.slice(3, 8)], env, root);
   assert.equal(logs.code, 0, logs.stderr);
   assert.match(logs.stdout, /^line 11\n[\s\S]*line 50\n$/);
+});
+
+test("logs with an arm prints what its agent did, and plan marks what the experiment left unsaid", async (t) => {
+  const { run, paths, root } = await prepareFixture(t);
+  const env = runEnvironment(paths);
+  const early = await crucible(["logs", run.runId, "without"], env, root);
+  assert.equal(early.code, 2);
+  assert.match(early.stderr, /without-candidate-skill has not started/);
+
+  const id = producerOf(run.assignment, "without-candidate-skill");
+  const block = (type: string, content: object, parent: string | null = null) => JSON.stringify({ type, parent_tool_use_id: parent, message: { content: [content] } });
+  await mkdir(join(run.runDir, "producers", id), { recursive: true });
+  await writeFile(join(run.runDir, "producers", id, "stdout.jsonl"), [
+    JSON.stringify({ type: "system" }),
+    block("assistant", { type: "text", text: "I'll look first." }),
+    block("assistant", { type: "tool_use", id: "t1", name: "Bash", input: { command: "ls\n-la", description: "List files" } }),
+    block("user", { type: "tool_result", tool_use_id: "t1", content: "index.js" }),
+    block("assistant", { type: "tool_use", id: "t2", name: "Read", input: { file_path: "/a.png" } }, "t0"),
+    block("user", { type: "tool_result", tool_use_id: "t2", is_error: true, content: "No such file" }, "t0"),
+  ].join("\n") + "\n");
+  await updateProducer(run.runDir, id, { state: "complete", startedAt: "2026-01-01T00:00:00.000Z" });
+  await appendRunEvent(run.runDir, { time: "2026-01-01T00:03:20.000Z", producer: id, kind: "tool.started", nativeId: "t1" });
+  const logs = await crucible(["logs", run.runId, "without"], env, root);
+  assert.equal(logs.code, 0, logs.stderr);
+  assert.equal(logs.stdout, [
+    "         I'll look first.",
+    "     3m  Bash: ls -la",
+    "     3m  │ Read: /a.png",
+    "     3m  │ failed: No such file",
+    "",
+  ].join("\n"));
+  assert.match((await crucible(["logs", run.runId, id, "--full"], env, root)).stdout, /index\.js/, "a producer ID names its arm, and --full prints results");
+
+  await writeFile(join(run.runDir, "experiment.yaml"), "name: fixture\nskills: {environment: clean}\n");
+  const plan = await crucible(["plan", "fixture"], env, root);
+  assert.equal(plan.code, 0, plan.stderr);
+  assert.match(plan.stdout, /Prompt, the same for every arm\n  improve\n/);
+  assert.match(plan.stdout, /environment  clean\n/);
+  assert.match(plan.stdout, /skills       candidate-skill\n/);
+  assert.match(plan.stdout, /stopped after  1s per arm \(default\)/);
+  assert.match(plan.stdout, /1\. quality/, "the whole rubric");
+});
+
+test("compare serves every arm on one page, and blind letters stay put and need --key to explain", async (t) => {
+  const root = await tempDirectory(t, "crucible-cli-");
+  await mkdir(join(root, "bin"));
+  await writeFile(join(root, "bin", "open"), "#!/bin/sh\n");
+  await chmod(join(root, "bin", "open"), 0o755);
+  const env = { CRUCIBLE_CONFIG: "/dev/null", CRUCIBLE_ARCHIVE_ROOT: join(root, "archive"), CRUCIBLE_RUNS_ROOT: join(root, "runs"), PATH: `${join(root, "bin")}:${process.env.PATH}` };
+  const entry = join(root, "archive", "pages");
+  for (const arm of ["a", "b"]) {
+    await mkdir(join(entry, "outputs", arm), { recursive: true });
+    await writeFile(join(entry, "outputs", arm, "index.html"), `<p>from ${arm}</p>`);
+  }
+  await writeFile(join(entry, "result.json"), JSON.stringify(judgedResult({ runId: "ab-00000031", name: "Secret winner" })));
+
+  const key = await crucible(["compare", "0000003", "--key"], env, root);
+  assert.equal(key.code, 0, key.stderr);
+  const arms = Object.fromEntries([...key.stdout.matchAll(/^([AB]) +([ab]) /gm)].map(([, letter, arm]) => [letter, arm]));
+  assert.deepEqual(Object.values(arms).sort(), ["a", "b"]);
+
+  const served = spawn(process.execPath, [CLI, "compare", "0000003", "--blind"], { env: { ...process.env, ...env }, cwd: root });
+  t.after(() => served.kill("SIGKILL"));
+  const out = await new Promise<string>((resolve, reject) => {
+    let text = "";
+    served.stdout.on("data", (chunk) => { text += chunk; if (text.includes("Serving")) resolve(text); });
+    served.on("exit", () => reject(new Error(`compare exited: ${text}`)));
+  });
+  const page = await (await fetch(/at (http:\S+)/.exec(out)![1]!)).text();
+  assert.doesNotMatch(page, /Secret winner|outputs|>a<|>b</, "nothing on the page names an arm");
+  const frames = [...page.matchAll(/<iframe src="([^"]+)" title="([AB])"/g)];
+  assert.equal(frames.length, 2);
+  for (const [, url, letter] of frames) assert.equal(await (await fetch(url!)).text(), `<p>from ${arms[letter!]}</p>`);
 });

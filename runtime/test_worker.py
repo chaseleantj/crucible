@@ -420,6 +420,20 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         finally:
             session.scratch.cleanup()
 
+    async def test_memory_samples_leave_out_reclaimable_cache_and_never_fail_the_run(self):
+        session = worker.Worker()
+        session.memory_limit = 1000
+        try:
+            session.environment = SimpleNamespace(exec=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="700\n900\n300\n", stderr="")))
+            self.assertEqual(await session.read_memory("/cgroup"), {"usedBytes": 400, "peakBytes": 900, "limitBytes": 1000})
+            for broken in (SimpleNamespace(return_code=1, stdout="", stderr="gone"), SimpleNamespace(return_code=0, stdout="700\n", stderr="")):
+                session.environment = SimpleNamespace(exec=AsyncMock(return_value=broken))
+                self.assertIsNone(await session.read_memory("/cgroup"))
+            session.environment = SimpleNamespace(exec=AsyncMock(side_effect=RuntimeError("Command timed out after 10 seconds")))
+            self.assertIsNone(await session.read_memory("/cgroup"))
+        finally:
+            session.scratch.cleanup()
+
     async def test_persistent_output_timeout_reports_vm_and_stops_retrying(self):
         session = worker.Worker()
         session.memory_limit = 768 * 1024 * 1024

@@ -6,7 +6,7 @@ import { agentScratch } from "./paths.js";
 import { removeTree, sha256File, manifestFingerprint, writePrivateFile } from "./files.js";
 import { agentIdentity, armFor, describeIdentity, describeToolSetup, environmentFor, producerFor, taskFor } from "./config.js";
 import { describeSharedMaterial } from "./skills.js";
-import { armCost, describeCost, type CostRecord } from "./cost.js";
+import { armCost, describeCost, loggedCost, type CostRecord } from "./cost.js";
 import { NOT_JUDGED_NOTE, RUNNER_CAPTURE_NOTE, describeOutcome, renderReportHtml } from "./html.js";
 import { readJson, readOptionalJson, writeJson } from "./json.js";
 import { reportEvidence } from "./report-assets.js";
@@ -48,8 +48,11 @@ export async function reportRun(run: ResolvedRun): Promise<string> {
   const producers: Record<string, AgentIdentity> = Object.fromEntries(
     arms.map((arm) => [arm.label, reused[arm.label]?.producer ?? agentIdentity(producerFor(run.config.producer, arm))]),
   );
-  const cost = async (label: string) =>
-    armCost(producers[label]!, await readOptionalJson<CostRecord>(join(run.runDir, "cost", `${producerOf(run.assignment, label)}.json`)));
+  const cost = async (label: string) => {
+    const id = producerOf(run.assignment, label);
+    const spent = armCost(producers[label]!, await readOptionalJson<CostRecord>(join(run.runDir, "cost", `${id}.json`)));
+    return spent && { ...spent, ...await loggedCost(run.runDir, id, producers[label]!.agent) };
+  };
   const sourceManifest = await readJson<FileManifest>(join(run.runDir, "manifests", "source.json"));
   const candidateHashes = await Promise.all(arms.filter((arm) => arm.candidate).map(async (arm) => {
     const manifest = await readJson<FileManifest>(join(run.runDir, "manifests", `candidate-${arm.label}.json`));

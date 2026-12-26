@@ -8,7 +8,7 @@ import { InfrastructureError, UserError, isInfrastructureFailure } from "../src/
 import { writeJson } from "../src/json.js";
 import { completionOutcome, gatewayFailure, queuePriority, reachable, relaunchOnce, startRun, stillDriving, stopRun, type ProducerFailure } from "../src/runner.js";
 import { claimRunner, readRunState, setRunState, updateJudge, updateProducer } from "../src/state.js";
-import { renderStatus, statusJson } from "../src/status.js";
+import { renderSnapshot, snapshot, snapshotRun, waitStatus } from "../src/status.js";
 import { prepareFixture } from "./support/run.js";
 import { prepareUnjudged } from "./support/unjudged.js";
 
@@ -149,25 +149,26 @@ test("status calls a running run whose runner died dead, and shows which of its 
     running: [{ name: "crucible-a", label: "", since: now - 60 }, { name: "crucible-b", label: `${run.runId}/${first}`, since: now - 30 }],
     waiting: [{ name: "crucible-c", label: `${run.runId}/${second}`, since: now - 10 }],
   };
-  const live = await renderStatus(run, queue);
-  assert.match(live, new RegExp(`^${run.runId}  running`));
-  assert.match(live, new RegExp(`${first}\\s+preparing guest`));
-  assert.match(live, new RegExp(`${second}\\s+waiting for a guest slot`));
-  assert.match(live, /Guest slots on this Mac: 2 of 2 in use, 1 waiting/);
-  assert.match(live, /an older Crucible\s+running/);
+  const [firstArm, secondArm] = [run.assignment.arms[first], run.assignment.arms[second]];
+  const stateOf = async (arm: string | undefined, slots = queue) => (await snapshotRun(run, slots)).agents.find((agent) => agent.arm === arm)!.state;
+  assert.equal((await snapshotRun(run, queue)).phase, "producing");
+  assert.equal(await stateOf(firstArm), "booting");
+  assert.equal(await stateOf(secondArm), "queued");
+  assert.match(renderSnapshot(await snapshot([run], queue)), /VMs: 2 of 2 running, 1 queued/);
 
   // Waiting out the pause before an automatic relaunch is still work in progress, not an interrupted run.
   await updateProducer(run.runDir, second, { state: "ready", relaunchAt: new Date(Date.now() + 45_000).toISOString() });
-  const relaunching = await renderStatus(run, { ...queue, waiting: [] });
-  assert.match(relaunching, new RegExp(`${second}\\s+relaunching in 4\\ds`));
-  assert.doesNotMatch(relaunching, /interrupted|dead/);
+  assert.match(await stateOf(secondArm, { ...queue, waiting: [] }), /^relaunching in 4\ds$/);
+  assert.equal((await snapshotRun(run, queue)).active, true);
 
-  const dead = spawnSync("/usr/bin/true").pid;
-  await writeJson(join(run.runDir, "state.json"), { ...await readRunState(run.runDir), runner: { pid: dead } });
-  const status = await renderStatus(run, queue);
-  assert.match(status, new RegExp(`^${run.runId}  dead`));
-  assert.match(status, new RegExp(`the runner \\(pid ${dead}\\) exited while the run was marked running`));
-  assert.equal(JSON.parse(await statusJson(run, queue)).runnerDead, true);
+  // The runner dies with an arm still queued. That arm reads as ready to start, but nothing will start it.
+  await writeJson(join(run.runDir, "state.json"), { ...await readRunState(run.runDir), runner: { pid: spawnSync("/usr/bin/true").pid } });
+  const dead = await snapshotRun(run, queue);
+  assert.deepEqual([dead.phase, dead.active], ["dead", false]);
+  assert.equal(dead.next, `crucible stop ${run.runId}, then crucible run ${run.runId} --detach`);
+  assert.match(renderSnapshot(await snapshot([run], queue)), /The process that ran this is gone/);
+  const { ok } = await waitStatus([run], 25);
+  assert.equal(ok, false, "a wait returns instead of waiting for the dead runner");
 });
 
 test("a relaunch goes ahead only while this runner still drives the run: stop, or a new runner, cancels it", async (t) => {

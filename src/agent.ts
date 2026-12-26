@@ -6,7 +6,7 @@ import { adapterFor, armEnvironment, guestConfiguration, prepareRuntimeDirectori
 import { UserError, isInfrastructureFailure } from "./errors.js";
 import { writeJson } from "./json.js";
 import { memoryFailure, type GuestMemory, type HarborSession } from "./harbor.js";
-import type { NormalizedEvent, ProducerConfig, ResolvedRun } from "./types.js";
+import type { MemorySample, NormalizedEvent, ProducerConfig, ResolvedRun } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -24,6 +24,7 @@ export interface AgentExecutionOptions {
   session: HarborSession;
   onStarted?: (details: { pid: number; processStartedAt?: string; startedAt: string }) => Promise<void>;
   onEvent?: (event: NormalizedEvent) => Promise<void>;
+  onMemory?: (memory: MemorySample) => Promise<void>;
 }
 
 export interface AgentExecutionResult {
@@ -42,7 +43,7 @@ export interface AgentExecutionResult {
   usage: Record<string, number | null> | null;
 }
 
-export type SetupOptions = Omit<AgentExecutionOptions, "prompt" | "onEvent" | "onStarted">;
+export type SetupOptions = Omit<AgentExecutionOptions, "prompt" | "onEvent" | "onStarted" | "onMemory">;
 
 /** Setup and the agent share one guest. Setup time is excluded from agent cost. */
 /** Why setup stopped, and whether the environment rather than the setup command is to blame. */
@@ -180,12 +181,17 @@ export async function executeAgent(options: AgentExecutionOptions): Promise<Agen
         for (const line of lines) await recordLine(line);
       },
       onStderr: async (chunk) => { await appendFile(join(options.logDir, "stderr.log"), chunk, { mode: 0o600 }); },
+      ...(options.onMemory ? { onMemory: options.onMemory } : {}),
     }).catch((error: unknown) => {
       if (mcpFailed) throw new UserError(terminalSummary ?? "An assigned MCP server did not connect");
       throw error;
     });
     if (pending) await recordLine(pending);
-    if (exit.memory) await writeJson(join(options.logDir, "memory.json"), exit.memory);
+    if (exit.memory) {
+      await writeJson(join(options.logDir, "memory.json"), exit.memory);
+      // The last sample may have missed the peak; the kernel's own count has not.
+      await options.onMemory?.({ usedBytes: 0, peakBytes: exit.memory.peakBytes, limitBytes: exit.memory.limitBytes });
+    }
     const outOfMemory = memoryFailure(exit.memory);
     if (outOfMemory) terminalSummary = outOfMemory;
     const completedAt = new Date(Date.now() - (exit.idleMs ?? 0)).toISOString();

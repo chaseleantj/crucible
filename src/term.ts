@@ -13,12 +13,31 @@ export function short(path: string): string {
   return path === home || path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path;
 }
 
+/** Bytes in the unit a Mac's memory is sold in: 1.2 GB, 24 GB. */
+export function gigabytes(bytes: number): string {
+  const value = bytes / 1024 ** 3;
+  return `${value >= 10 ? Math.round(value) : value.toFixed(1)} GB`;
+}
+
 /** True when `stream` is a terminal a person reads. */
 export const tty = (stream: Stream = process.stdout): boolean => Boolean(stream.isTTY);
 
 /** `text` in the given styles; plain for a pipe, and under NO_COLOR. */
 export const paint = (format: Format, text: string | number, stream: Stream = process.stdout): string =>
   styleText(format, String(text), { stream });
+
+/** True when a person is at the keyboard and can be asked to pick: the picker reads stdin and draws on stderr. */
+export const canAsk = (): boolean => Boolean(process.stdin.isTTY) && tty(process.stderr);
+
+/** `text` in `style`, with every occurrence of a word underlined, which reads on dark and light themes alike. */
+export function mark(text: string, words: string[], style: Format, stream: Stream = process.stdout): string {
+  const found = words.filter(Boolean).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (!found.length || !tty(stream)) return paint(style, text, stream);
+  return text
+    .split(new RegExp(`(${found.join("|")})`, "i"))
+    .map((part, index) => index % 2 ? paint(["bold", "underline"], part, stream) : paint(style, part, stream))
+    .join("");
+}
 
 /** The terminal's width, or Infinity for a pipe, so piped lines are never cut. */
 export const columns = (stream: Stream = process.stdout): number =>

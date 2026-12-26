@@ -42,6 +42,8 @@ export interface AgentAdapter {
   parseEvent(line: string, producerId: string): NormalizedEvent[];
   /** The agent's own usage, read from everything it wrote to stdout, or null when it reported none. */
   collectUsage(stdout: string): Usage | null;
+  /** The dollars the agent itself reported for the whole run, subagents included; absent for a CLI that reports none. */
+  collectCost?(stdout: string): number | null;
   /** The agent's own usage keys read as one set of counts, or null when it reported none. */
   normalizeUsage(usage: Usage | null): TokenCounts | null;
 }
@@ -352,6 +354,7 @@ const claudeAdapter: AgentAdapter = {
     };
   },
   parseEvent: parseClaudeEvent,
+  collectCost: claudeCost,
   collectUsage: sumClaudeUsage,
   normalizeUsage: (usage) => reports(usage, ["input_tokens", "output_tokens"])
     ? {
@@ -416,12 +419,22 @@ function parseClaudeEvent(line: string, producerId: string): NormalizedEvent[] {
       time: new Date().toISOString(),
       producer: producerId,
       kind: block.type === "tool_use" ? "tool.started" : "tool.finished",
-      ...(typeof block.name === "string" ? { summary: block.name } : {}),
+      ...(typeof block.name === "string" ? { summary: describeTool(block.name, block.input) } : {}),
       ...(typeof block.id === "string" ? { nativeId: block.id }
         : typeof block.tool_use_id === "string" ? { nativeId: block.tool_use_id } : {}),
     });
   }
   return events.length > 0 ? events : parseStructuredEvent(line, producerId);
+}
+
+/** The part of each tool's input that says what the call is about. */
+const TOOL_SUBJECTS = ["command", "file_path", "path", "pattern", "query", "url", "skill", "description", "prompt"];
+
+/** A tool call in a few words: its name and what it was pointed at, on one line. */
+export function describeTool(name: string, input: unknown, max = 300): string {
+  const fields = input && typeof input === "object" ? input as Record<string, unknown> : {};
+  const subject = TOOL_SUBJECTS.map((key) => fields[key]).find((value): value is string => typeof value === "string" && value.trim() !== "");
+  return (subject ? `${name}: ${subject.replace(/\s+/g, " ").trim()}` : name).slice(0, max);
 }
 
 /** CLI overrides are TOML, not JSON objects. Quote inline table keys and strings; CLI dotted path names are literal. */
@@ -657,6 +670,20 @@ function sumClaudeUsage(stdout: string): Usage | null {
   }
   if (output !== null) total.output_tokens = output;
   return total;
+}
+
+/** Claude Code ends with its cost so far; when a headless run prints several results, the last covers them all. */
+function claudeCost(stdout: string): number | null {
+  for (const line of stdout.trimEnd().split("\n").reverse()) {
+    if (!line.includes('"total_cost_usd"')) continue;
+    try {
+      const value = JSON.parse(line) as Record<string, unknown>;
+      if (value.type === "result" && typeof value.total_cost_usd === "number") return value.total_cost_usd;
+    } catch {
+      // A tool's output can quote the field; only a result event counts.
+    }
+  }
+  return null;
 }
 
 /** The last usage object an agent printed: Codex and Cursor report running totals, so the last one is the whole run. */

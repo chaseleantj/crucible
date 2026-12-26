@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { processExists } from "./agent.js";
 import { RUNNER_ROOT } from "./paths.js";
-import type { StartCheck } from "./types.js";
+import type { MemorySample, StartCheck } from "./types.js";
 
 const RUNTIME = join(RUNNER_ROOT, "runtime");
 const PYTHON = join(homedir(), ".local", "share", "crucible", "harbor", "venv", "bin", "python");
@@ -40,6 +40,8 @@ export interface HarborCommand {
   signal?: AbortSignal;
   onStdout?: (chunk: string) => void | Promise<void>;
   onStderr?: (chunk: string) => void | Promise<void>;
+  /** The workload's memory, every few seconds while the command runs. */
+  onMemory?: (memory: MemorySample) => void | Promise<void>;
 }
 
 export interface HarborResult {
@@ -69,6 +71,7 @@ interface Pending {
   reject: (error: Error) => void;
   onStdout?: HarborCommand["onStdout"];
   onStderr?: HarborCommand["onStderr"];
+  onMemory?: HarborCommand["onMemory"];
   callbacks: Promise<void>;
   callbackError?: Error;
 }
@@ -116,14 +119,16 @@ export class HarborSession {
   }
 
   private receive(line: string): void {
-    let message: { id: number; result?: unknown; error?: string; event?: string; data?: string };
+    let message: { id: number; result?: unknown; error?: string; event?: string; data?: string; memory?: MemorySample };
     try { message = JSON.parse(line) as typeof message; }
     catch { this.fail(new Error("Harbor worker returned an invalid protocol message")); this.process.kill("SIGTERM"); return; }
     const pending = this.pending.get(message.id);
     if (!pending) return;
     if (message.event) {
-      const callback = message.event === "stdout" ? pending.onStdout : pending.onStderr;
-      if (callback && message.data) pending.callbacks = pending.callbacks.then(() => callback(message.data!)).catch((error: unknown) => {
+      const { data, memory } = message;
+      const output = message.event === "stdout" ? pending.onStdout : pending.onStderr;
+      const callback = memory ? pending.onMemory && (() => pending.onMemory!(memory)) : output && data ? () => output(data) : undefined;
+      if (callback) pending.callbacks = pending.callbacks.then(callback).catch((error: unknown) => {
         pending.callbackError = error instanceof Error ? error : new Error(String(error));
       });
       return;
@@ -136,7 +141,7 @@ export class HarborSession {
     }, (error: unknown) => pending.reject(error instanceof Error ? error : new Error(String(error))));
   }
 
-  async request<T>(op: string, values: Record<string, unknown>, callbacks: Pick<HarborCommand, "onStdout" | "onStderr"> = {}): Promise<T> {
+  async request<T>(op: string, values: Record<string, unknown>, callbacks: Pick<HarborCommand, "onStdout" | "onStderr" | "onMemory"> = {}): Promise<T> {
     if (this.closed || this.closing) throw new Error("Harbor session is closed");
     const id = ++this.sequence;
     const result = new Promise<unknown>((resolve, reject) => {
@@ -149,13 +154,13 @@ export class HarborSession {
   }
 
   async execute(options: HarborCommand): Promise<HarborResult> {
-    const { onStdout, onStderr, signal, ...command } = options;
+    const { onStdout, onStderr, onMemory, signal, ...command } = options;
     const cancel = () => { this.process.kill("SIGTERM"); };
     signal?.throwIfAborted();
     signal?.addEventListener("abort", cancel, { once: true });
     try {
       return await this.request<HarborResult>("execute", command, {
-        ...(onStdout ? { onStdout } : {}), ...(onStderr ? { onStderr } : {}),
+        ...(onStdout ? { onStdout } : {}), ...(onStderr ? { onStderr } : {}), ...(onMemory ? { onMemory } : {}),
       });
     } finally {
       signal?.removeEventListener("abort", cancel);

@@ -23,6 +23,8 @@ STATE = Path.home() / ".local/state/crucible/harbor"
 GUEST_WORKSPACE = "/workspace"
 CLEANUP_SECONDS = 20
 OUTPUT_READ_TIMEOUT_SECONDS = 30
+MEMORY_SAMPLE_SECONDS = 5
+MEMORY_READ_TIMEOUT_SECONDS = 10
 OUTPUT_READ_ATTEMPTS = 3
 OUTPUT_READ_RETRY_SECONDS = 1
 # Lets every arm of a run that just started join the queue before any of them takes a slot.
@@ -465,6 +467,20 @@ class Worker:
                     ) from error
                 await asyncio.sleep(OUTPUT_READ_RETRY_SECONDS)
 
+    async def read_memory(self, cgroup):
+        """
+        What the workload holds right now, for `crucible status`. File cache the kernel can drop at will
+        is left out, since it fills any limit without running the guest out of memory. A missed sample
+        returns None: watching a run must never fail it.
+        """
+        command = f"cat {cgroup}/memory.current {cgroup}/memory.peak; sed -n 's/^inactive_file //p' {cgroup}/memory.stat"
+        try:
+            sample = await self.checked(command, user="root", timeout_sec=MEMORY_READ_TIMEOUT_SECONDS)
+            current, peak, inactive = (int(line) for line in (sample.stdout or "").split())
+        except (RuntimeError, ValueError):
+            return None
+        return {"usedBytes": max(0, current - inactive), "peakBytes": peak, "limitBytes": self.memory_limit}
+
     async def execute(self, request):
         identifier = request["id"]
         directory = f"/tmp/crucible-exec-{uuid.uuid4().hex}"
@@ -487,6 +503,7 @@ class Worker:
         outputs = {"stdout": [], "stderr": []}
         decoders = {key: codecs.getincrementaldecoder("utf-8")("replace") for key in offsets}
         completed = False
+        next_sample = 0
         try:
             while True:
                 # Only an empty poll begun after exit proves both streams are
@@ -514,6 +531,10 @@ class Worker:
                             outputs[stream].append(tail)
                             emit({"id": identifier, "event": stream, "data": tail})
                     return {**status, **{k: "".join(v) for k, v in outputs.items()}}
+                if time.monotonic() >= next_sample:
+                    if memory := await self.read_memory(cgroup):
+                        emit({"id": identifier, "event": "memory", "memory": memory})
+                    next_sample = time.monotonic() + MEMORY_SAMPLE_SECONDS
                 await asyncio.sleep(0.2)
         finally:
             pending_error = sys.exception()

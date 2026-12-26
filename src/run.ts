@@ -4,6 +4,7 @@ import { UserError } from "./errors.js";
 import { readJson, readOptionalJson } from "./json.js";
 import { pathsConfig, runDirectory } from "./paths.js";
 import { readRunState } from "./state.js";
+import { either, suggest } from "./term.js";
 import type { Assignment, ExperimentConfig, PathsConfig, ResolvedRun, RunLocation, RunResult, RunView } from "./types.js";
 
 /** A run ID as `crucible prepare` prints it: ab- and eight hex digits. */
@@ -77,6 +78,20 @@ export function producerOf(assignment: Assignment, label: string): string {
   const producerId = Object.keys(assignment.arms).find((id) => assignment.arms[id] === label);
   if (!producerId) throw new Error(`No producer is assigned to ${label}`);
   return producerId;
+}
+
+/**
+ * The arm a person means by `ref`: its label, the start of only one label, or
+ * the producer ID older output showed. Throws, naming the arms, when it is none.
+ */
+export function armNamed(runId: string, labels: string[], ref: string, assignment?: Assignment): string {
+  if (labels.includes(ref)) return ref;
+  const byId = assignment?.arms[ref];
+  if (byId) return byId;
+  const starting = labels.filter((label) => label.toLowerCase().startsWith(ref.toLowerCase()));
+  if (starting.length === 1) return starting[0]!;
+  const near = starting.length > 0 ? starting : suggest(ref, labels);
+  throw new UserError(`${runId} has no arm ${ref}.`, { hint: near.length > 0 ? `Did you mean ${either(near)}?` : `Its arms: ${either(labels)}.` });
 }
 
 export interface ListedRun {

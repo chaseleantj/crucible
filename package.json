@@ -28,6 +28,7 @@
   },
   "files": [
     "crucible",
+    "completions",
     "dist/src/**/*.js",
     "dist/src/**/*.d.ts",
     "docs/*.md",

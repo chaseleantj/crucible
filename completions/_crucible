@@ -1,0 +1,28 @@
+#compdef crucible
+# Tab completion for crucible in zsh. Commands and options are read from
+# `crucible help`, runs from `crucible list` and arms from the run itself when
+# Tab is pressed, so no name is written here.
+
+local -a found
+# Command lines sit under a group heading; the usage and example lines start with crucible itself.
+local commands='/^Examples$/,$d; /^  crucible/d; s/^  \([a-z]*\).*   \(.*\)$/\1:\2/p'
+local options='/^Options$/,/^$/s/^  \(--[a-z-]*\).*   \(.*\)$/\1:\2/p'
+# Every table row that starts with a run's ID, as id:the rest.
+local runs='s/^\(ab-[0-9a-f]*\)  *\(.*\)$/\1:\2/p'
+
+if [[ $PREFIX == -* ]]; then
+  found=(${(f)"$(crucible help $words[2] 2>/dev/null | sed -n $options)"})
+  _describe option found
+elif (( CURRENT == 2 )) || [[ $CURRENT:$words[2] == 3:help ]]; then
+  found=(${(f)"$(crucible help 2>/dev/null | sed -n $commands)"})
+  _describe command found
+elif [[ $words[2] == (show|logs) ]] && (( CURRENT == 4 )); then
+  # The arms, from the result, or from the live status before there is one.
+  found=(${(uf)"$({ crucible result $words[3] --json || crucible status $words[3] --json } 2>/dev/null | sed -nE 's/^ *"(label|arm)": "(.*)",?$/\2/p')"})
+  _describe arm found
+elif [[ $words[2] == (run|prepare) && $CURRENT == 3 ]]; then
+  _files -g '*.y(a|)ml'
+elif [[ $words[2] == (plan|start|stop|judge|capture|report|archive|status|result|show|compare|logs|clean|delete|run) ]]; then
+  found=(${(f)"$(crucible list 2>/dev/null | sed -n $runs)"})
+  _describe run found
+fi

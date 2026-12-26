@@ -1,6 +1,6 @@
-import { describeTokens } from "./cost.js";
-import { table } from "./term.js";
-import type { JudgedResult, RunResult, TokenCounts } from "./types.js";
+import { describeTokens, dollars } from "./cost.js";
+import { duration, table } from "./term.js";
+import type { ArmCost, JudgedResult, RunResult, TokenCounts } from "./types.js";
 import { isJudged } from "./verdict.js";
 
 const MISSING = "—";
@@ -43,8 +43,8 @@ export function renderSeries(all: RunResult[], series: string): string {
     "",
     `${runCount(results.length, judged.length)} run${results.length === 1 ? "" : "s"}: ${tally(judged, NONE_JUDGED)}. Mean total: ${meanTotals(judged, NONE_JUDGED)}.`,
     "",
-    "Mean tokens per run:",
-    ...labels.map((label) => `  ${label}: ${meanTokens(results, label)}`),
+    "Mean per run:",
+    table(["arm", "time", "cost", "tokens"], labels.map((label) => [label, meanTime(results, label), meanDollars(results, label), meanTokens(results, label)])),
     "",
     "Totals compare only within a series, where the rubric and task are the same.",
   ].join("\n");
@@ -78,16 +78,32 @@ function meanTotals(results: JudgedResult[], empty: string): string {
   }).join(" · ");
 }
 
+function mean(results: RunResult[], label: string, of: (cost: ArmCost) => number | undefined): number | null {
+  const values = results.map((result) => result.cost[label]).flatMap((cost) => cost ? of(cost) ?? [] : []);
+  return values.length === 0 ? null : values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+function meanTime(results: RunResult[], label: string): string {
+  const time = mean(results, label, (cost) => cost.wallTimeMs);
+  return time === null ? MISSING : duration(time);
+}
+
+/** Across the runs whose agent reported dollars. */
+function meanDollars(results: RunResult[], label: string): string {
+  const cost = mean(results, label, (spent) => spent.costUsd);
+  return cost === null ? MISSING : dollars(cost);
+}
+
 /** What one arm spent per run on average, across the runs whose agent reported it. */
 function meanTokens(results: RunResult[], label: string): string {
   const counted = results.map((result) => result.cost[label]?.tokens).filter((tokens): tokens is TokenCounts => tokens !== undefined && tokens !== null);
   if (counted.length === 0) return "tokens unavailable";
-  const mean = (of: (tokens: TokenCounts) => number) => Math.round(counted.reduce((sum, tokens) => sum + of(tokens), 0) / counted.length);
+  const average = (of: (tokens: TokenCounts) => number) => Math.round(counted.reduce((sum, tokens) => sum + of(tokens), 0) / counted.length);
   return describeTokens({
-    input: mean((tokens) => tokens.input),
-    output: mean((tokens) => tokens.output),
-    cacheRead: mean((tokens) => tokens.cacheRead),
-    cacheWrite: mean((tokens) => tokens.cacheWrite),
+    input: average((tokens) => tokens.input),
+    output: average((tokens) => tokens.output),
+    cacheRead: average((tokens) => tokens.cacheRead),
+    cacheWrite: average((tokens) => tokens.cacheWrite),
   });
 }
 

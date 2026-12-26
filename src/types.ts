@@ -144,6 +144,13 @@ export type RunState =
 
 export type ProducerState = "ready" | "running" | "complete" | "failed" | "stopped";
 
+/** A guest workload's memory: what it holds now, without file cache the kernel can drop, its highest use, and its limit. */
+export interface MemorySample {
+  usedBytes: number;
+  peakBytes: number;
+  limitBytes: number;
+}
+
 export interface ProducerStatus {
   state: ProducerState;
   pid?: number;
@@ -152,6 +159,10 @@ export interface ProducerStatus {
   completedAt?: string;
   lastActivityAt?: string;
   toolCalls: number;
+  /** The tool call it made last, in a few words. */
+  doing?: string;
+  /** Its guest's memory when last sampled; absent for a run an older Crucible drove. */
+  memory?: MemorySample;
   exitCode?: number;
   timedOut?: boolean;
   error?: string;
@@ -312,6 +323,10 @@ export interface ArmCost {
   /** The agent's own usage keys, exactly as it reported them. */
   usage: Record<string, number | null> | null;
   tokens: TokenCounts | null;
+  /** What the agent itself said the work cost at API prices, in dollars. Only Claude Code says; Crucible never estimates it. */
+  costUsd?: number;
+  /** The most memory the arm's guest used, for choosing the next run's `runtime.memoryMb`. */
+  peakMemoryBytes?: number;
 }
 
 /** Which agent, model, and effort one arm of a run used, and how anything extra was hooked in. */

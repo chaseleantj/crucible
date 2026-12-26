@@ -121,14 +121,14 @@ export async function updateJudge(runDir: string, update: Partial<ProducerStatus
 
 /**
  * The hooks that keep one agent's row current while it runs: the process on
- * start, then its last activity and tool-call count as events arrive, at most
- * once a second. Every event is appended to the run's log as well.
+ * start, then its last activity, tool calls and memory as they arrive, at most
+ * once a second between tool calls. Every event is appended to the run's log as well.
  */
 export function trackAgent(
   runDir: string,
   agentId: string,
   update: (patch: Partial<ProducerStatus>) => Promise<unknown>,
-): Pick<Required<AgentExecutionOptions>, "onStarted" | "onEvent"> {
+): Pick<Required<AgentExecutionOptions>, "onStarted" | "onEvent" | "onMemory"> {
   let toolCalls = 0;
   let lastStateUpdate = 0;
   return {
@@ -140,11 +140,15 @@ export function trackAgent(
       if (event.kind === "tool.started") toolCalls += 1;
       await appendRunEvent(runDir, event);
       const now = Date.now();
-      if (now - lastStateUpdate >= HEARTBEAT_INTERVAL_MS || event.kind.startsWith("agent.")) {
+      // A tool call is always written: it may be the last news for minutes.
+      const calling = event.kind === "tool.started";
+      if (now - lastStateUpdate >= HEARTBEAT_INTERVAL_MS || calling || event.kind.startsWith("agent.")) {
         lastStateUpdate = now;
-        await update({ lastActivityAt: event.time, toolCalls });
+        await update({ lastActivityAt: event.time, toolCalls, ...(calling && event.summary ? { doing: event.summary } : {}) });
       }
     },
+    // Not activity: a hung agent still holds memory, and must still read as stalled.
+    onMemory: async (memory) => { await update({ memory }); },
   };
 }
 
