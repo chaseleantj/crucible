@@ -1,18 +1,40 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { createServer } from "node:net";
 import test from "node:test";
 import { InfrastructureError, UserError, isInfrastructureFailure } from "../src/errors.js";
+import { writeJson } from "../src/json.js";
 import { completionOutcome, gatewayFailure, queuePriority, reachable, relaunchOnce, startRun, stillDriving, stopRun, type ProducerFailure } from "../src/runner.js";
-import { readRunState, recordRunner, setRunState, updateJudge, updateProducer } from "../src/state.js";
+import { claimRunner, readRunState, setRunState, updateJudge, updateProducer } from "../src/state.js";
 import { renderStatus, statusJson } from "../src/status.js";
 import { prepareFixture } from "./support/run.js";
+import { prepareUnjudged } from "./support/unjudged.js";
 
 test("start refuses a run that is already marked running", async (t) => {
   const { run } = await prepareFixture(t);
   await setRunState(run.runDir, "running");
   await assert.rejects(startRun(run), /already marked running/);
   assert.equal((await readRunState(run.runDir)).state, "running");
+});
+
+test("restarting a stopped run with finished producers audits their original outputs", async (t) => {
+  const { run } = await prepareUnjudged(t, { "result.txt": "original" });
+  await setRunState(run.runDir, "running");
+  for (const id of Object.keys(run.assignment.arms)) await updateProducer(run.runDir, id, { state: "complete", toolCalls: 7 });
+  await stopRun(run);
+  const stopped = await readRunState(run.runDir);
+  assert.equal(stopped.state, "stopped");
+  assert.equal(await startRun(run), "produced");
+  const resumed = await readRunState(run.runDir);
+  assert.equal(resumed.state, "produced");
+  assert.deepEqual(resumed.producers, stopped.producers);
+  const report = JSON.parse(await readFile(join(run.runDir, "audit", "report.json"), "utf8"));
+  assert.deepEqual(Object.keys(report.contextChanges).sort(), Object.keys(stopped.producers).sort());
+  for (const id of Object.keys(stopped.producers)) {
+    assert.equal(await readFile(join(run.tempDir, id, "source", "result.txt"), "utf8"), "original");
+  }
 });
 
 test("stop marks agents whose runner died stopped, the judge included, instead of refusing", async (t) => {
@@ -117,8 +139,7 @@ test("longer arms queue ahead of shorter ones, an arm without an estimate counts
 test("status calls a running run whose runner died dead, and shows which of its guests wait for a slot", async (t) => {
   const { run } = await prepareFixture(t);
   const [first, second] = Object.keys(run.assignment.arms) as [string, string];
-  await setRunState(run.runDir, "running");
-  await recordRunner(run.runDir);
+  await claimRunner(run.runDir, "start");
   // A worker that registered but is not yet up: its own process is alive.
   await updateProducer(run.runDir, first, { state: "running", pid: process.pid });
   await updateProducer(run.runDir, second, { state: "running", pid: process.pid });
@@ -142,7 +163,7 @@ test("status calls a running run whose runner died dead, and shows which of its 
   assert.doesNotMatch(relaunching, /interrupted|dead/);
 
   const dead = spawnSync("/usr/bin/true").pid;
-  await recordRunner(run.runDir, dead);
+  await writeJson(join(run.runDir, "state.json"), { ...await readRunState(run.runDir), runner: { pid: dead } });
   const status = await renderStatus(run, queue);
   assert.match(status, new RegExp(`^${run.runId}  dead`));
   assert.match(status, new RegExp(`the runner \\(pid ${dead}\\) exited while the run was marked running`));
@@ -152,8 +173,7 @@ test("status calls a running run whose runner died dead, and shows which of its 
 test("a relaunch goes ahead only while this runner still drives the run: stop, or a new runner, cancels it", async (t) => {
   const { run } = await prepareFixture(t);
   const [producerId] = Object.keys(run.assignment.arms) as [string];
-  await setRunState(run.runDir, "running");
-  await recordRunner(run.runDir);
+  await claimRunner(run.runDir, "start");
   await updateProducer(run.runDir, producerId, { state: "ready", relaunchAt: new Date().toISOString() });
   assert.equal(await stillDriving(run, producerId), true);
 
@@ -162,7 +182,7 @@ test("a relaunch goes ahead only while this runner still drives the run: stop, o
 
   // `crucible start` after the stop: the run is running again, under another runner.
   await setRunState(run.runDir, "running");
-  await recordRunner(run.runDir, spawnSync("/usr/bin/true").pid!);
+  await writeJson(join(run.runDir, "state.json"), { ...await readRunState(run.runDir), runner: { pid: spawnSync("/usr/bin/true").pid! } });
   await updateProducer(run.runDir, producerId, { state: "ready" });
   assert.equal(await stillDriving(run, producerId), false, "the old runner must not relaunch under the new one");
 });

@@ -15,45 +15,35 @@ import { harborChecks, memoryFailure, openHarbor, type HarborSession } from "./h
 import { COLLECTION_FILE, UNCOLLECTED_FILE, collectAgentOutput } from "./recovery.js";
 import { skillLoader, type SkillCatalogEntry } from "./skills.js";
 import { subagentLoader, type SubagentCatalogEntry } from "./subagents.js";
-import { appendRunEvent, readRunState, recordRunner, resetProducer, setRunState, trackAgent, updateJudge, updateProducer } from "./state.js";
+import { appendRunEvent, claimRunner, readRunState, resetProducer, setRunState, trackAgent, updateJudge, updateProducer } from "./state.js";
 import type { AgentName, ProducerStatus, ResolvedRun, StartCheck } from "./types.js";
 
 /** Produces every pending arm; "stopped" when the run was stopped before the outputs were complete. */
 export async function startRun(run: ResolvedRun): Promise<"produced" | "stopped"> {
   assertGuestCompatible(run.config.sandbox, run.config.nodeModules);
-  const view = await readRunState(run.runDir);
-  if (view.state === "running") {
-    throw new UserError(`Run is already marked running. Follow it with: crucible status ${run.runId} --watch, or stop it first: crucible stop ${run.runId}`);
-  }
-  if (view.state !== "prepared" && view.state !== "failed" && view.state !== "stopped") {
-    throw new UserError(`Run already has complete outputs; current state is ${view.state}`);
-  }
-
+  const view = await claimRunner(run.runDir, "start");
   const pending = Object.entries(view.producers)
     .filter(([, producer]) => producer.state !== "complete")
     .map(([producerId]) => producerId);
-  // Every producer finished but the run never reached "produced": the audit
-  // failed after them. Only that step is left to redo.
-  if (pending.length === 0) return finishRun(run);
-
-  for (const producerId of pending) await prepareLaunch(run, producerId);
-  const checks = await runStartChecks(run, pending.filter((id) => !armFor(run.config, run.assignment.arms[id]!).reuse));
-  await writeJson(join(run.runDir, "checks.json"), { checkedAt: new Date().toISOString(), checks });
-  const failed = checks.filter((check) => !check.passed);
-  if (failed.length > 0) {
-    throw new UserError(`Start checks failed:\n${failed.map((check) => `- ${check.name}${check.detail ? `: ${check.detail}` : ""}`).join("\n")}`);
-  }
-
-  await setRunState(run.runDir, "running");
-  await recordRunner(run.runDir);
-  await keepAwake();
   try {
+    // A previous runner may have stopped between the last producer and the audit.
+    if (pending.length === 0) return await finishRun(run);
+
+    for (const producerId of pending) await prepareLaunch(run, producerId);
+    const checks = await runStartChecks(run, pending.filter((id) => !armFor(run.config, run.assignment.arms[id]!).reuse));
+    await writeJson(join(run.runDir, "checks.json"), { checkedAt: new Date().toISOString(), checks });
+    const failed = checks.filter((check) => !check.passed);
+    if (failed.length > 0) {
+      throw new UserError(`Start checks failed:\n${failed.map((check) => `- ${check.name}${check.detail ? `: ${check.detail}` : ""}`).join("\n")}`);
+    }
+
+    await keepAwake();
+    if (!await ownsRun(run)) return "stopped";
     const results = await Promise.all(pending.map(async (producerId) => ({ producerId, error: await produce(run, producerId) })));
     // Stopped, and maybe started again by another runner: the run is no longer this one's to finish.
     if (!await ownsRun(run)) return "stopped";
     const failures = results.filter((result) => result.error);
     if (failures.length > 0) {
-      await setRunState(run.runDir, "failed", "running");
       throw new UserError([
         "One or more producers failed:",
         ...failures.map((failure) => `- ${failure.producerId}: ${failure.error}`),
@@ -63,7 +53,7 @@ export async function startRun(run: ResolvedRun): Promise<"produced" | "stopped"
     return await finishRun(run);
   } catch (error) {
     // Whatever stops this runner, the run must not stay "running" with nobody driving it.
-    if (await ownsRun(run)) await setRunState(run.runDir, "failed", "running");
+    await setRunState(run.runDir, "failed", "running");
     throw error;
   }
 }
@@ -155,10 +145,10 @@ function firstLine(text: string): string {
 
 /** What happens once every producer is complete: the audit, and the state that lets the judge begin. */
 async function finishRun(run: ResolvedRun): Promise<"produced" | "stopped"> {
-  const state = (await readRunState(run.runDir)).state;
-  if (state === "stopped") return "stopped";
+  if (!await ownsRun(run)) return "stopped";
   const audit = await auditRun(run);
-  await setRunState(run.runDir, "produced", state);
+  const view = await setRunState(run.runDir, "produced", "running");
+  if (view.state !== "produced" || view.runner?.pid !== process.pid) return "stopped";
   if (audit.warnings.length > 0) {
     process.stderr.write(`Audit recorded ${audit.warnings.length} warning(s); they will appear in the report.\n`);
   }

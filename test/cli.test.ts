@@ -5,12 +5,20 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { claimRunner, readRunState, setRunState, updateProducer } from "../src/state.js";
+import { waitStatus } from "../src/status.js";
+import type { PathsConfig } from "../src/types.js";
 import { tempDirectory } from "./support/files.js";
 import { judgedResult } from "./support/results.js";
 import { prepareFixture } from "./support/run.js";
+import { prepareUnjudged } from "./support/unjudged.js";
 
 const CLI = fileURLToPath(new URL("../src/cli.js", import.meta.url));
 const execFileAsync = promisify(execFile);
+
+function runEnvironment(paths: PathsConfig) {
+  return { CRUCIBLE_CONFIG: "/dev/null", CRUCIBLE_RUNS_ROOT: paths.runRoot, CRUCIBLE_TEMP_ROOT: paths.tempRoot, CRUCIBLE_ARCHIVE_ROOT: paths.archiveRoot };
+}
 
 async function crucible(args: string[], env: NodeJS.ProcessEnv, cwd: string) {
   try {
@@ -60,9 +68,36 @@ test("check fails on a broken entry, and config and list read the configured roo
   assert.equal(JSON.parse(list.stdout).root, join(root, "archive"));
 });
 
+test("a second detached command cannot replace the original runner or write its log", async (t) => {
+  const { run, paths, root } = await prepareFixture(t);
+  const env = runEnvironment(paths);
+  const original = await claimRunner(run.runDir, "start");
+  for (const command of ["run", "start", "judge"]) {
+    const duplicate = await crucible([command, run.runId, "--detach"], env, root);
+    assert.equal(duplicate.code, 2, duplicate.stderr);
+    assert.match(duplicate.stderr, /already marked running/);
+    assert.deepEqual(await readRunState(run.runDir), original);
+  }
+  await assert.rejects(access(join(run.runDir, "runner.log")), { code: "ENOENT" });
+});
+
+test("two simultaneous detached restarts of finished producers leave one runner to report and archive", { timeout: 10_000 }, async (t) => {
+  const { run, paths, root } = await prepareUnjudged(t, { "result.txt": "saved" });
+  for (const id of Object.keys(run.assignment.arms)) await updateProducer(run.runDir, id, { state: "complete" });
+  await setRunState(run.runDir, "stopped");
+  const launch = () => crucible(["run", run.runId, "--detach"], runEnvironment(paths), root);
+  const attempts = await Promise.all([launch(), launch()]);
+  const { report, ok } = await waitStatus(run, 25);
+  const log = await readFile(join(run.runDir, "runner.log"), "utf8");
+  assert.deepEqual(attempts.map(({ code }) => code).sort(), [0, 2], log);
+  assert.equal(ok, true, report);
+  assert.equal((await readRunState(run.runDir)).state, "reported", log);
+  assert.match(log, /Archive:/);
+});
+
 test("--detach hands the command to a background process that writes to the run's log", async (t) => {
   const { run, paths, root } = await prepareFixture(t);
-  const env = { CRUCIBLE_CONFIG: "/dev/null", CRUCIBLE_RUNS_ROOT: paths.runRoot, CRUCIBLE_TEMP_ROOT: paths.tempRoot, CRUCIBLE_ARCHIVE_ROOT: paths.archiveRoot };
+  const env = runEnvironment(paths);
   const log = join(run.runDir, "runner.log");
 
   const launched = await crucible(["judge", run.runId, "--detach"], env, root);
@@ -225,7 +260,7 @@ test("show opens the report, or serves an arm's output and opens the page that s
 
 test("logs prints the end of a detached run's log", async (t) => {
   const { run, paths, root } = await prepareFixture(t);
-  const env = { CRUCIBLE_CONFIG: "/dev/null", CRUCIBLE_RUNS_ROOT: paths.runRoot, CRUCIBLE_TEMP_ROOT: paths.tempRoot, CRUCIBLE_ARCHIVE_ROOT: paths.archiveRoot };
+  const env = runEnvironment(paths);
   const none = await crucible(["logs"], env, root);
   assert.equal(none.code, 2);
   assert.match(none.stderr, /has no runner\.log\.\n  Only a run started with --detach writes one\./);

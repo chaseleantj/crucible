@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
-import { recordRunner, setRunState, updateProducer } from "../src/state.js";
+import { claimRunner, setRunState, updateProducer } from "../src/state.js";
 import { activeRuns, renderBoard, waitStatus } from "../src/status.js";
 import { prepareFixture } from "./support/run.js";
 
@@ -11,7 +11,7 @@ test("a run whose runner is alive between the producers and the judge is still b
   await setRunState(run.runDir, "produced");
   assert.deepEqual((await activeRuns(paths)).map((active) => active.runId), [], "no agent at work and no runner");
   // This test's own process stands in for the runner packaging the judge's inputs.
-  await recordRunner(run.runDir);
+  await claimRunner(run.runDir, "judge");
   assert.deepEqual((await activeRuns(paths)).map((active) => active.runId), [run.runId]);
   assert.match(await renderBoard({ running: [], waiting: [], capacity: null }, paths), new RegExp(`^${run.runId}  produced`));
 });
@@ -21,7 +21,7 @@ test("a wait lasts as long as the runner does, then says where the run stands", 
   await setRunState(run.runDir, "produced");
   // A short-lived process stands in for the runner between the producers and the judge.
   const runner = spawn(process.execPath, ["-e", "setTimeout(() => {}, 400)"]);
-  await recordRunner(run.runDir, runner.pid);
+  await claimRunner(run.runDir, "judge", () => runner.pid!);
   const began = Date.now();
   const { report, ok } = await waitStatus(run, 25);
   assert.ok(Date.now() - began >= 300, "it outlasted the runner");

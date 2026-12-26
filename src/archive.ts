@@ -2,7 +2,7 @@ import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, stat } f
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { changedPaths, withholdNonArmFiles } from "./baseline.js";
-import { copyTree, listFiles, removeTree, writePrivateFile } from "./files.js";
+import { copyTree, isTreeNoise, listFiles, removeTree, writePrivateFile } from "./files.js";
 import { readOptionalJson, writeJson } from "./json.js";
 import { describeOutcome } from "./html.js";
 import { isJudged } from "./verdict.js";
@@ -12,6 +12,7 @@ import { pathsConfig } from "./paths.js";
 import { readRunState } from "./state.js";
 import type { ResolvedRun, RunResult } from "./types.js";
 import { archiveReportAssets } from "./report-assets.js";
+import { contentType } from "./serve.js";
 import { slug } from "./slug.js";
 import { isViewableArtifact } from "./artifact-view.js";
 
@@ -130,31 +131,53 @@ function finalArtifacts(result: RunResult, label: string, files: string[]): Fina
 
 /** Only explicit local references travel with the final pages; no source-tree copy. */
 async function copyArtifacts(source: string, destination: string, pages: FinalPage[]): Promise<void> {
-  const copied = new Set<string>();
+  const visited = new Set<string>();
+  const root = resolve(source) + sep;
+  const realRoot = await realpath(source) + sep;
   /** Bare module specifiers resolve through the page's import map; the map travels down to every module the page reaches. */
-  async function copy(path: string, finalPage = false, importMap: ImportMap = new Map()): Promise<void> {
+  async function copy(path: string, finalPage = false, importMap: ImportMap = new Map(), page = path): Promise<void> {
     const absolute = inside(source, path);
     const key = relative(source, absolute);
-    if (copied.has(key) || !(await stat(absolute).catch(() => null))?.isFile()) return;
-    if (!(await realpath(absolute)).startsWith(await realpath(source) + sep)) {
+    if (!finalPage && (isTreeNoise(key) || key.split(sep).some((part) => part.startsWith(".")))) return;
+    const script = /\.m?js$/i.test(key);
+    const html = /\.html?$/i.test(key);
+    if (html) page = key;
+    // The same script can load different files when two pages use it.
+    const visit = script ? page + "\0" + key : key;
+    if (visited.has(visit) || !(await stat(absolute).catch(() => null))?.isFile()) return;
+    if (!(await realpath(absolute)).startsWith(realRoot)) {
       throw new UserError(`Artifact link leaves its folder: ${path}`);
     }
-    copied.add(key);
+    visited.add(visit);
     await mkdir(dirname(join(destination, key)), { recursive: true });
     await copyFile(absolute, join(destination, key));
     if (![".html", ".htm", ".md", ".markdown", ".css", ".js", ".mjs", ".svg"].includes(extname(key).toLowerCase())) return;
     const text = await readFile(absolute, "utf8");
-    if (finalPage && /\.html?$/i.test(key) && (/(?:src|poster)\s*=\s*["']\/(?!\/)|<link\b[^>]*href\s*=\s*["']\/(?!\/)|<script\b[^>]*src\s*=\s*["'][^"']*\.(?:ts|tsx|jsx)(?:[?"'])/i.test(text))) {
+    if (finalPage && html && (/(?:src|poster)\s*=\s*["']\/(?!\/)|<link\b[^>]*href\s*=\s*["']\/(?!\/)|<script\b[^>]*src\s*=\s*["'][^"']*\.(?:ts|tsx|jsx)(?:[?"'])/i.test(text))) {
       throw new UserError(`Final page ${key} needs a build or root-relative runtime assets. Build with relative asset URLs, then archive with --build-dir <directory>; the raw run remains available.`);
     }
-    if (/\.html?$/i.test(key)) importMap = new Map([...importMap, ...readImportMap(text, dirname(absolute))]);
-    for (const reference of localReferences(text)) {
+    if (html) importMap = readImportMap(text, dirname(absolute));
+    const pageDir = dirname(resolve(source, page));
+    for (const { reference, moduleRelative, suffix } of runtimeReferences(text, script || html)) {
       const target = reference.split(/[?#]/)[0]!;
       if (!target || target.includes("\u0000")) continue;
-      // A literal is a runtime reference only when it names an existing local file.
-      const candidate = mapImport(importMap, target) ?? resolve(dirname(absolute), target);
-      if (!candidate.startsWith(resolve(source) + sep)) continue;
-      await copy(relative(source, candidate), false, importMap);
+      const base = script && !moduleRelative ? pageDir : dirname(absolute);
+      const mapped = moduleRelative ? mapImport(importMap, target) : null;
+      const candidate = mapped ?? resolve(base, target);
+      if (!candidate.startsWith(root)) continue;
+      if (!suffix) {
+        await copy(relative(source, candidate), false, importMap, page);
+        continue;
+      }
+      // Never expand a computed filename over the whole project or a subtree.
+      const directory = target.endsWith("/") ? candidate : dirname(candidate);
+      if (directory === base || !directory.startsWith(root) || !await isDirectory(directory)) continue;
+      if (!(await realpath(directory)).startsWith(realRoot)) throw new UserError(`Asset directory leaves its folder: ${target}`);
+      for (const file of await readdir(directory, { withFileTypes: true })) {
+        if (!file.isFile() || !file.name.endsWith(suffix)) continue;
+        const path = join(directory, file.name);
+        if (path.startsWith(candidate)) await copy(relative(source, path), false, importMap, page);
+      }
     }
   }
   for (const page of pages) {
@@ -171,23 +194,62 @@ async function copyArtifacts(source: string, destination: string, pages: FinalPa
   }
 }
 
-/**
- * Every quoted string, CSS url(), and Markdown link target that could name a
- * local file: attribute values and module or URL literals included. Each quote
- * kind is scanned on its own, so an empty string such as CSS `content:""` or an
- * apostrophe in prose cannot shift the pairing of the other kind and swallow
- * the references after it. Junk candidates are harmless: a reference only
- * matters when it names an existing file inside the output folder.
- */
+interface Reference {
+  reference: string;
+  moduleRelative: boolean;
+  suffix?: string;
+}
+
 export function localReferences(text: string): string[] {
-  const patterns = [/"([^"\n]*)"/g, /'([^'\n]*)'/g, /url\(\s*([^\s)'"]+)\s*\)/g, /\]\(([^\s)]+)\)/g];
-  const references: string[] = [];
-  for (const pattern of patterns) {
-    for (const [, reference] of text.matchAll(pattern)) {
-      if (reference && !/^(?:[a-z][\w+.-]*:|\/|#)/i.test(reference)) references.push(reference);
+  return [...runtimeReferences(text, false)].map(({ reference }) => reference);
+}
+
+function* runtimeReferences(text: string, scripts: boolean): Generator<Reference> {
+  const local = (url: string) => url && !/^(?:[a-z][\w+.-]*:|\/|#)/i.test(url);
+  // Ordinary URLs in scripts are relative to the document. Imports and
+  // new URL(..., import.meta.url) resolve beside the script instead.
+  const modules = new Set<number>();
+  if (scripts) {
+    for (const match of text.matchAll(/\b(?:from|import\s*\(?|new\s+URL\s*\()\s*["'`]/g)) {
+      const index = match.index + match[0].length - 1;
+      if (match[0].startsWith("new") && !/^[^;\n]*?,\s*import\.meta\.url\s*\)/.test(text.slice(index))) continue;
+      modules.add(index);
     }
   }
-  return references;
+  // Scan quote kinds separately so an apostrophe in prose cannot swallow later attributes.
+  const patterns = [/"([^"\n]*)"/g, /'([^'\n]*)'/g, /url\(\s*([^\s)'"]+)\s*\)/g, /\]\(([^\s)]+)\)/g];
+  for (const pattern of patterns) {
+    for (const match of text.matchAll(pattern)) {
+      const reference = match[1]!;
+      if (!local(reference)) continue;
+      yield { reference, moduleRelative: modules.has(match.index) };
+    }
+  }
+  for (const [, , candidates] of text.matchAll(/\b(?:image)?srcset\s*=\s*(["'])(.*?)\1/gis)) {
+    // A URL may contain a comma (especially a data: URL). A trailing
+    // comma ends a URL alone, otherwise skip its width or density descriptor.
+    for (const [, url] of candidates!.matchAll(/(\S+)(?:(?<!,)\s+[^,]*)?,?/g)) {
+      const reference = url!.replace(/,+$/, "");
+      if (local(reference)) yield { reference, moduleRelative: false };
+    }
+  }
+  if (!scripts) return;
+  // A named directory and a literal extension bound the possible files in
+  // "views/" + name + ".js" or `images/${name}.webp`. No producer code runs.
+  const dynamic = [
+    /["']([\w./-]+\/[\w.-]*)["']\s*\+[^;\n]+?\+\s*["']([\w.-]*\.\w+)["']/g,
+    /`([\w./-]+\/[\w.-]*)\$\{[^`\n]+\}([\w.-]*\.\w+)`/g,
+  ];
+  for (const pattern of dynamic) {
+    for (const match of text.matchAll(pattern)) {
+      const reference = match[1]!, suffix = match[2]!;
+      if (!local(reference) || !/[\w-]\/[^/]*$/.test(reference)) continue;
+      const type = contentType("asset" + suffix);
+      if (/^(?:image|video|audio|font|model)\/|^text\/(?:javascript|css)/.test(type)) {
+        yield { reference, moduleRelative: modules.has(match.index), suffix };
+      }
+    }
+  }
 }
 
 /** Import-map specifier (exact, or a prefix ending in "/") to the absolute local path it maps to. */

@@ -189,6 +189,65 @@ test("archives retain referenced runtime assets and discard unrelated captures a
   assert.ok((await stat(join(run.runDir, "frozen", "source"))).isDirectory());
 });
 
+test("archived pages keep responsive images and scripts loaded when a reader changes views", async (t) => {
+  const { run, paths } = await prepareFixture(t);
+  await materializeOutputs(run, {
+    "index.html": [
+      '<picture><source srcset="images/portrait.webp 1x, images/large.webp?v=2 2x">',
+      '<img src="images/train.webp" srcset="images/train.webp 800w, images/wide.webp 1600w"></picture>',
+      '<script type="module" src="scripts/main.js"></script>',
+      '<a href="lesson/index.html">Lesson</a>',
+    ].join("\n"),
+    "images/portrait.webp": "small",
+    "images/large.webp": "large",
+    "images/train.webp": "train",
+    "images/wide.webp": "wide",
+    "scripts/main.js": [
+      'import "./helper.js";',
+      'load("assets/views/" + n + (small() ? "-s" : "") + ".js");',
+      'image.src = `assets/thumbs/${n}.webp`;',
+      'fetch("lesson.json");',
+      'new URL("page.png", document.baseURI);',
+      'load("assets/views/" + n + ".txt");',
+    ].join("\n"),
+    "scripts/helper.js": 'new URL("./icon.svg", import.meta.url)',
+    "scripts/icon.svg": "<svg/>",
+    "assets/views/canyon.js": 'import "./nested/shared.js";',
+    "assets/views/canyon-s.js": "small view",
+    "assets/views/nested/shared.js": "shared",
+    "assets/views/nested/unrelated.js": "unused",
+    "assets/views/.hidden.js": "hidden",
+    "assets/views/.env": "private",
+    "assets/views/notes.md": "private",
+    "assets/views/other.txt": "private",
+    "page.png": "page image",
+    "assets/thumbs/canyon.webp": "thumb",
+    "assets/thumbs/source.js": "unused",
+    "lesson.json": "first",
+    "lesson/index.html": '<script type="module" src="../scripts/main.js"></script>',
+    "lesson/lesson.json": "second",
+    "scripts/lesson.json": "unrelated",
+  });
+  const result = fixtureResult(run, { "without-candidate-skill": 6, "with-candidate-skill": 8 });
+  await writeJson(join(run.runDir, "result.json"), await withArchiveCaptures(run, result));
+  await writeFile(join(run.runDir, "report.html"), "<h1>Comparison</h1>");
+  await setRunState(run.runDir, "reported");
+  const archive = await archiveRun(run, paths.archiveRoot);
+  await cleanRun(run);
+  await archiveRun(run, paths.archiveRoot);
+  for (const { label } of result.arms) {
+    const output = join(archive, "outputs", label);
+    assert.deepEqual((await readdir(join(output, "images"))).sort(), ["large.webp", "portrait.webp", "train.webp", "wide.webp"]);
+    assert.deepEqual((await readdir(join(output, "scripts"))).sort(), ["helper.js", "icon.svg", "main.js"]);
+    assert.deepEqual((await readdir(join(output, "assets/views"))).sort(), ["canyon-s.js", "canyon.js", "nested"]);
+    assert.deepEqual(await readdir(join(output, "assets/views/nested")), ["shared.js"]);
+    assert.deepEqual(await readdir(join(output, "assets/thumbs")), ["canyon.webp"]);
+    assert.equal(await readFile(join(output, "page.png"), "utf8"), "page image");
+    assert.equal(await readFile(join(output, "lesson.json"), "utf8"), "first");
+    assert.equal(await readFile(join(output, "lesson/lesson.json"), "utf8"), "second");
+  }
+});
+
 test("archives follow import-map mappings to vendored modules", async (t) => {
   const { run, paths } = await prepareFixture(t);
   await materializeOutputs(run, {
@@ -398,6 +457,12 @@ test("archive reference scanning survives empty quoted strings before a script a
 test("an apostrophe in prose does not shift the pairing of double-quoted attribute values", () => {
   const references = localReferences("<p>Ada's notes</p><link rel=\"stylesheet\" href=\"style.css\"><img src=\"hero.png\" alt=\"Ada's dog\"><script src=\"app.js\"></script>");
   for (const expected of ["style.css", "hero.png", "app.js"]) assert.ok(references.includes(expected), `${expected} in ${JSON.stringify(references)}`);
+});
+
+test("srcset distinguishes descriptors and commas in data URLs from local paths", () => {
+  const references = localReferences('<img srcset="data:image/svg+xml,private.txt 1x, phone.png 2x,wide.png 3x">');
+  assert.ok(references.includes("phone.png") && references.includes("wide.png"));
+  assert.ok(!references.includes("private.txt"));
 });
 
 test("module literals, CSS urls, and Markdown links are found; absolute URLs and fragments are not", () => {

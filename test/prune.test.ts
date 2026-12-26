@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { pathsConfig } from "../src/paths.js";
 import { pruneCandidates, pruneOldRuns, pruneRun } from "../src/prune.js";
-import { recordRunner } from "../src/state.js";
+import { claimRunner } from "../src/state.js";
 import type { PathsConfig, RunState } from "../src/types.js";
 import { tempDirectory } from "./support/files.js";
 
@@ -108,7 +108,7 @@ test("a run prunes archived finished runs and unfinished runs past the window, a
   await writeRun(paths, { runId: "ab-00000017", state: "produced", ageDays: 2 });
   // Old and unfinished, but its runner, this test's own process, is still driving it.
   await writeRun(paths, { runId: "ab-00000018", state: "produced", ageDays: 10 });
-  await recordRunner(join(paths.runRoot, "ab-00000018"));
+  await claimRunner(join(paths.runRoot, "ab-00000018"), "judge");
 
   const pruned = await pruneOldRuns("ab-00000015", paths);
   assert.equal(pruned.count, 3);

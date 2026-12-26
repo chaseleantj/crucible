@@ -17,7 +17,7 @@ import { prepareRun } from "./prepare.js";
 import { AUTO_PRUNE_MIN_AGE_DAYS, formatBytes, pruneCandidates, pruneOldRuns, pruneRun } from "./prune.js";
 import { reportRun, cleanRun } from "./report.js";
 import { listRuns, loadRun, loadRunLocation } from "./run.js";
-import { recordRunner } from "./state.js";
+import { claimRunner } from "./state.js";
 import { agentChecks, startRun, stopRun } from "./runner.js";
 import { harborChecks } from "./harbor.js";
 import { renderSeries, renderSeriesIndex } from "./series.js";
@@ -490,27 +490,27 @@ async function runCommand([target]: string[], flags: Flags): Promise<void> {
  */
 async function launchDetached(run: ResolvedRun, args: string[]): Promise<void> {
   const log = join(run.runDir, "runner.log");
-  const output = openSync(log, "a", 0o600);
-  try {
-    writeSync(output, `\n${new Date().toISOString()} crucible ${args.join(" ")}\n`);
-    const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, ...args], {
-      detached: true,
-      stdio: ["ignore", output, output],
-    });
-    child.unref();
-    // The background process names itself the runner only once its checks pass.
-    // Naming it here means the run reads as driven from the moment this returns,
-    // so a wait started straight after does not find it idle.
-    if (child.pid) await recordRunner(run.runDir, child.pid);
-    stdout.write([
-      done(`Running ${run.runId} in the background (pid ${child.pid}).`),
-      `Log: ${log}`,
-      `Follow it with: crucible status ${run.runId} --watch, or block until it ends with --wait`,
-      "",
-    ].join("\n"));
-  } finally {
-    closeSync(output);
-  }
+  const view = await claimRunner(run.runDir, args[0] === "judge" ? "judge" : "start", () => {
+    const output = openSync(log, "a", 0o600);
+    try {
+      writeSync(output, `\n${new Date().toISOString()} crucible ${args.join(" ")}\n`);
+      const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, ...args], {
+        detached: true,
+        stdio: ["ignore", output, output],
+      });
+      if (!child.pid) throw new UserError("Could not launch the background runner.");
+      child.unref();
+      return child.pid;
+    } finally {
+      closeSync(output);
+    }
+  });
+  stdout.write([
+    done(`Running ${run.runId} in the background (pid ${view.runner!.pid}).`),
+    `Log: ${log}`,
+    `Follow it with: crucible status ${run.runId} --watch, or block until it ends with --wait`,
+    "",
+  ].join("\n"));
 }
 
 /** The newest run record, for commands that default to it. */

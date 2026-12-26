@@ -1,6 +1,8 @@
 import { appendFile, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { processStartTime, type AgentExecutionOptions } from "./agent.js";
+import { UserError } from "./errors.js";
+import { runDriven } from "./health.js";
 import { readJson, writeJson } from "./json.js";
 import type { NormalizedEvent, ProducerStatus, RunState, RunView } from "./types.js";
 
@@ -33,23 +35,38 @@ export async function setRunState(runDir: string, state: RunState, expected?: Ru
   return withRunLock(runDir, async () => {
     const view = await readRunState(runDir);
     if (expected !== undefined && view.state !== expected) return view;
-    view.state = state;
-    view.updatedAt = new Date().toISOString();
-    await writeJson(join(runDir, VIEW_FILE), view);
-    await appendRunEvent(runDir, { time: view.updatedAt, kind: `run.${state}` });
-    return view;
+    if (expected === "running" && view.runner?.pid !== process.pid) return view;
+    return transition(runDir, view, state);
   });
 }
 
+async function transition(runDir: string, view: RunView, state: RunState): Promise<RunView> {
+  view.state = state;
+  view.updatedAt = new Date().toISOString();
+  await writeJson(join(runDir, VIEW_FILE), view);
+  await appendRunEvent(runDir, { time: view.updatedAt, kind: `run.${state}` });
+  return view;
+}
+
 /**
- * Names the process driving the run's producers, so `crucible status` can tell
- * a run that is still producing from one whose runner died.
+ * Reserve a detached child's PID before releasing the lock. Only that child
+ * can then start work. A foreground start takes the same lock before touching
+ * any workspace, including when all that remains is the audit.
  */
-export async function recordRunner(runDir: string, pid = process.pid): Promise<RunView> {
-  const processStartedAt = await processStartTime(pid);
+export async function claimRunner(runDir: string, action: "start" | "judge", launch?: () => number): Promise<RunView> {
   return withRunLock(runDir, async () => {
     const view = await readRunState(runDir);
+    const takingOver = launch !== undefined || view.runner?.pid !== process.pid;
+    if (view.state === "running" || (takingOver && await runDriven(view))) {
+      throw new UserError(`Run is already marked running. Follow it with: crucible status ${view.runId} --watch`);
+    }
+    if (action === "start" && view.state !== "prepared" && view.state !== "failed" && view.state !== "stopped") {
+      throw new UserError(`Run already has complete outputs; current state is ${view.state}`);
+    }
+    const pid = launch ? launch() : process.pid;
+    const processStartedAt = await processStartTime(pid);
     view.runner = { pid, ...(processStartedAt ? { processStartedAt } : {}) };
+    if (!launch && action === "start") return transition(runDir, view, "running");
     view.updatedAt = new Date().toISOString();
     await writeJson(join(runDir, VIEW_FILE), view);
     return view;

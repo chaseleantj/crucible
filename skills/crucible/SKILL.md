@@ -13,6 +13,8 @@ The documentation sits next to the `crucible` executable, in `dirname "$(readlin
 
 Before setting anything up, check whether the work needs a graphics card. Arms and the judge run in Linux VMs without one, so WebGL, Blender and local models all run on a few CPU cores. Light three.js or canvas work is fine. For very heavy GPU work, such as path-traced renders, light baking, large real-time scenes, video or model training, advise the user against Crucible: runs take hours, agents may hold back because they see their own work running slowly, and the result may not match a machine with a GPU. Say so and suggest running the comparison directly on a machine with one, or a lighter version of the task. If the user still wants the run, go ahead and repeat this limit with the result.
 
+For browser-heavy 3D, start with `runtime.memoryMb: 8192` per guest. Take captures sequentially and close each browser before opening the next. See `docs/runtime.md` for sizing and concurrency.
+
 1. Run `crucible doctor`. It checks the Harbor runtime, agent image, provider logins, and screenshot prerequisites. Follow its runtime setup instructions if needed. If a credential is missing, point the user to `CREDENTIALS.md` in the repository. If Chromium is missing, run the `npm run setup:browsers` command the check prints.
 2. Run `crucible config` to see the user's defaults (skills root, shared folders, exclusions, storage roots). An experiment only states what differs.
 3. Run `crucible init <path>` to write a starter experiment file, then edit it for the user's question:
@@ -44,7 +46,7 @@ Start `crucible run <run-id> --detach` with the prepared run. It prints a log pa
 
 Then run `crucible status <run-id> --wait` in the background. It prints nothing until the run ends or an agent stalls, then prints the status and how long it waited, and exits 1 when the run failed, stopped, died or stalled. Tell the user what it printed, with the times it measured and never an estimate. If it returned for a stall, say which arm and wait again: the second wait sits through that stall to the end. Do not write a polling loop of your own. A run passes through moments with no agent at work that are not its end, such as the gap between the producers and the judge, and `--wait` knows them.
 
-If the user asks how it is going, answer from `--json`, not from memory. If an arm fails or is stopped, `crucible start <run-id> --detach` relaunches it from the frozen inputs. Detach `crucible judge <run-id>` the same way. Use `crucible stop <run-id>` rather than killing processes; it stops the judge as well as producers. If the user wants to watch themselves, point them to `crucible status --watch`, and once it finishes to `crucible result <run-id>` and `crucible show <run-id> [arm]`.
+If the user asks how it is going, answer from `--json`, not from memory. If a run is active, follow it with `status`. After a failed or stopped producer phase, `crucible run <run-id> --detach` reuses completed arms, relaunches only unfinished ones, audits the results and continues the experiment. Use `start` instead to stop after the audit. Detach `crucible judge <run-id>` the same way. Use `crucible stop <run-id>` rather than killing processes; it stops the judge as well as producers. If the user wants to watch themselves, point them to `crucible status --watch`, and once it finishes to `crucible result <run-id>` and `crucible show <run-id> [arm]`.
 
 ## Report the result
 
